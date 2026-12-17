@@ -124,6 +124,7 @@ const devImpl = {
   async resetPassword() { return true; },
   async refreshUser() { return this._user; },
   async resendVerification() { return true; },
+  async claims() { return this._user ? { email: this._user.email, verified: true, provider: this._user.google ? "google.com" : "password" } : null; },
   _setUser(u) {
     this._user = u;
     if (u) localStorage.setItem("portal_dev_user", JSON.stringify(u));
@@ -266,6 +267,12 @@ if (isCloud) {
     async resendVerification() {
       if (auth.currentUser) await authM.sendEmailVerification(auth.currentUser);
     },
+    // Lo que Firestore realmente ve de tu sesión (las reglas leen estos mismos datos).
+    async claims() {
+      if (!auth.currentUser) return null;
+      const r = await auth.currentUser.getIdTokenResult(true);
+      return { email: r.claims.email || "", verified: r.claims.email_verified === true, provider: (r.claims.firebase && r.claims.firebase.sign_in_provider) || "" };
+    },
     watch(col, cb, where, onErr, opts) {
       const cs = [];
       if (where) cs.push(fs.where(where[0], "==", where[1]));
@@ -337,6 +344,7 @@ export const data = {
   resetPassword: (e) => activeImpl.resetPassword(e),
   refreshUser: () => activeImpl.refreshUser(),
   resendVerification: () => activeImpl.resendVerification(),
+  claims: () => activeImpl.claims(),
   watch: (c, cb, w, onErr, opts) => activeImpl.watch(c, cb, w, onErr, opts),
   watchDoc: (c, id, cb, onErr) => activeImpl.watchDoc(c, id, cb, onErr),
   list: (c, w) => activeImpl.list(c, w),

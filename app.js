@@ -98,12 +98,14 @@ const S = {
   schedView: "section",
   draft: null,
   busy: false,
+  errCols: [],
+  diag: null,
 };
 
 function resetState() {
   Object.assign(S, EMPTY(), {
     role: null, tab: null, periodFilter: null, selectedCourse: "", selectedSection: "", profAsg: "",
-    asgSection: "", studFilter: "", schedSection: "", schedTeacher: "", draft: null, busy: false,
+    asgSection: "", studFilter: "", schedSection: "", schedTeacher: "", draft: null, busy: false, errCols: [], diag: null,
     schoolSettings: { tramitesEnabled: false, strictMode: false, academicYear: CONFIG.academicYear, activePeriod: "B1" },
   });
 }
@@ -181,7 +183,24 @@ let scopeUnsubs = [];
 let scopeKey = "";
 let roleUnsub = null;
 
-const onWatchErr = (col) => (err) => toast(`No se pudo cargar ${col}: ${fmtErr(err)}`, "bad");
+const onWatchErr = (col) => (err) => {
+  if (!S.errCols.includes(col)) S.errCols.push(col);
+  if (S.errCols.length === 1) toast(`No se pudo cargar ${col}: ${fmtErr(err)}`, "bad");
+  if (!S.diag) {
+    S.diag = { pending: true };
+    data.claims().then((c) => { S.diag = c || {}; scheduleRender(); }).catch(() => { S.diag = {}; scheduleRender(); });
+  }
+  scheduleRender();
+};
+
+function errBanner() {
+  if (!S.errCols.length) return "";
+  const d = S.diag && !S.diag.pending ? S.diag : null;
+  return `<div class="alert"><b>No se pudieron leer datos de Firebase</b> (${S.errCols.map(esc).join(", ")}).
+    <p class="muted" style="margin:6px 0">${d ? `Sesión que ve Firebase: <b>${esc(d.email || "—")}</b> · correo verificado: <b>${d.verified ? "sí" : "NO"}</b> · acceso: <b>${esc(d.provider || "—")}</b>.` : "Revisando la sesión…"}</p>
+    <p class="muted">Causas más comunes: (1) las reglas de <b>Firestore</b> no están publicadas o se pegó otro archivo (la primera línea de servicio debe decir <code>service cloud.firestore</code>, no <code>firebase.storage</code>); (2) el correo no está verificado; (3) el propietario no entró con Google.</p>
+    <button class="btn sm" data-act="retryLoad" style="margin-top:8px">Reintentar</button></div>`;
+}
 
 function stopScope() {
   scopeUnsubs.forEach((u) => { try { u(); } catch { /* ya cerrado */ } });
@@ -1016,7 +1035,7 @@ function view() {
   if (!S.user.verified) return verifyView();
   if (S.loading || !S.role) return topbar() + `<div class="center"><div class="spin"></div></div>`;
   const body = ({ alumno: alumnoView, profesor: profesorView, director: directorView, secretaria: secretariaView }[S.role] || alumnoView)();
-  return topbar() + nav() + `<main class="wrap">${body}</main>`;
+  return topbar() + nav() + `<main class="wrap">${errBanner()}${body}</main>`;
 }
 
 function closeModal() { $modal.innerHTML = ""; }
@@ -1033,6 +1052,9 @@ const A = {
     const email = prompt("Ingresa tu correo para restablecer tu contraseña:");
     if (!email) return;
     data.resetPassword(email.trim()).then(() => toast("Revisa tu correo para restablecer la contraseña", "ok")).catch((e) => toast(fmtErr(e), "bad"));
+  },
+  retryLoad: async () => {
+    try { const u = await data.refreshUser(); handleUser(u); } catch (e) { toast(fmtErr(e), "bad"); }
   },
   resendVerif: () => data.resendVerification().then(() => toast("Correo de verificación reenviado", "ok")).catch((e) => toast(fmtErr(e), "bad")),
   checkVerif: async () => {
