@@ -1,21 +1,42 @@
 rules_version = '2';
 
+// Compatible con lo que sube data.js: submissions/{auth.uid}/{timestamp}_{nombre}
 service firebase.storage {
   match /b/{bucket}/o {
-    function signedIn() { return request.auth != null; }
-    function isOwnerOrStaff(uid) {
-      return signedIn() && (
-        request.auth.uid == uid ||
-        firestore.exists(/databases/(default)/documents/staff/$(request.auth.token.email.lower()))
-      );
+
+    function verified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function myEmail() { return request.auth.token.email.lower(); }
+
+    function isOwner() {
+      return verified()
+        && myEmail() == 'adminnegocio1923@gmail.com'
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function staffPath() { return /databases/(default)/documents/staff/$(myEmail()); }
+    // Personal registrado Y activo (un profesor desactivado pierde el acceso).
+    function activeStaff() {
+      return verified() && firestore.exists(staffPath())
+        && firestore.get(staffPath()).data.get('active', true) == true;
+    }
+    function isDirector() {
+      return isOwner()
+        || (activeStaff() && firestore.get(staffPath()).data.get('role', '') == 'director');
     }
 
     match /submissions/{uid}/{fileName} {
-      allow read: if isOwnerOrStaff(uid);
-      allow write: if signedIn()
+      allow read: if verified() && (request.auth.uid == uid || isOwner() || activeStaff());
+
+      // Solo crear: el alumno no puede sobrescribir ni borrar su evidencia.
+      allow create: if verified()
         && request.auth.uid == uid
+        && fileName.size() <= 200
         && request.resource.size <= 5 * 1024 * 1024
         && request.resource.contentType.matches('application/pdf|image/(jpeg|png|webp)');
+
+      allow delete: if isDirector();
     }
 
     match /{allPaths=**} {

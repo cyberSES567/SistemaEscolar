@@ -38,46 +38,51 @@ export function buildSeedData() {
         gradeName: g.name,
         section: sec,
         room: `Aula ${g.id}0${sec.charCodeAt(0) - 64}`,
-        tutor: `Prof. Tutor ${g.id}${sec}`,
+        tutorEmail: "",
       });
     });
   });
 
-  const teachers = [
-    { id: "prof-mat", email: "matematicas@colegio.edu.pe", name: "Prof. Carlos Mendoza", role: "profesor", areaId: "mat", areaName: "Matemática", active: true, availability: [0, 1, 2, 3, 4], maxHours: 24 },
-    { id: "prof-com", email: "comunicacion@colegio.edu.pe", name: "Prof. Lucía Fernández", role: "profesor", areaId: "com", areaName: "Comunicación", active: true, availability: [0, 1, 2, 3, 4], maxHours: 24 },
-    { id: "prof-cyt", email: "ciencias@colegio.edu.pe", name: "Prof. Jorge Quispe", role: "profesor", areaId: "cyt", areaName: "Ciencia y Tecnología", active: true, availability: [0, 1, 2, 3, 4], maxHours: 22 },
+  const staff = [
+    { id: "matematicas@colegio.edu.pe", email: "matematicas@colegio.edu.pe", name: "Prof. Carlos Mendoza", role: "profesor", areaId: "mat", areaName: "Matemática", active: true, availability: [0, 1, 2, 3, 4], maxHours: 24 },
+    { id: "comunicacion@colegio.edu.pe", email: "comunicacion@colegio.edu.pe", name: "Prof. Lucía Fernández", role: "profesor", areaId: "com", areaName: "Comunicación", active: true, availability: [0, 1, 2, 3, 4], maxHours: 24 },
+    { id: "ciencias@colegio.edu.pe", email: "ciencias@colegio.edu.pe", name: "Prof. Jorge Quispe", role: "profesor", areaId: "cyt", areaName: "Ciencia y Tecnología", active: true, availability: [0, 1, 2, 3, 4], maxHours: 24 },
+    { id: "secretaria@colegio.edu.pe", email: "secretaria@colegio.edu.pe", name: "Lic. Carmen Soto", role: "secretaria", active: true },
   ];
 
   const students = [
-    { id: "stu-1", uid: "demo-alumno", email: "alumno@colegio.edu.pe", name: "Mateo Silva Rojas", gradeId: "3", section: "A", sectionId: "3A", active: true, code: "2027-03A-01", guardian: "María Rojas (987654321)" },
-    { id: "stu-2", uid: "stu-2", email: "valeria.torres@colegio.edu.pe", name: "Valeria Torres Díaz", gradeId: "3", section: "A", sectionId: "3A", active: true, code: "2027-03A-02", guardian: "Luis Torres (987654322)" },
+    { id: "alumno@colegio.edu.pe", email: "alumno@colegio.edu.pe", name: "Mateo Silva Rojas", gradeId: "3", section: "A", sectionId: "3A", active: true, code: "2027-3A-01", guardian: "María Rojas (987654321)" },
+    { id: "valeria.torres@colegio.edu.pe", email: "valeria.torres@colegio.edu.pe", name: "Valeria Torres Díaz", gradeId: "3", section: "A", sectionId: "3A", active: true, code: "2027-3A-02", guardian: "Luis Torres (987654322)" },
   ];
 
-  const courses = CONFIG.mineduAreas.filter((a) => !a.optional).map((a) => {
-    const t = teachers.find((x) => x.areaId === a.id) || teachers[0];
-    return {
-      id: `cur-${a.id}`,
-      areaId: a.id,
-      name: a.name,
-      hoursPerWeek: a.hoursPerWeek,
-      teacherEmail: t.email,
-      teacherName: t.name,
-      competencies: a.competencies,
-      subtopics: a.subtopics || [],
-    };
+  const courses = CONFIG.mineduAreas.filter((a) => a.hoursPerWeek > 0).map((a) => ({
+    id: `cur-${a.id}`,
+    areaId: a.id,
+    name: a.name,
+    hoursPerWeek: a.hoursPerWeek,
+    competencies: a.competencies,
+    subtopics: a.subtopics || [],
+  }));
+
+  const assignments = [];
+  sections.forEach((sec) => {
+    courses.forEach((c) => {
+      const t = staff.find((x) => x.role === "profesor" && x.areaId === c.areaId);
+      if (t) assignments.push({ id: `${sec.id}_${c.id}`, sectionId: sec.id, courseId: c.id, courseName: c.name, teacherEmail: t.email, teacherName: t.name });
+    });
   });
 
   const settings = [
-    { id: "school", tramitesEnabled: false, academicYear: CONFIG.academicYear, activePeriod: "B1", schoolName: CONFIG.schoolName }
+    { id: "school", tramitesEnabled: false, strictMode: false, academicYear: CONFIG.academicYear, activePeriod: "B1", schoolName: CONFIG.schoolName },
   ];
 
-  return { sections, staff: teachers, students, courses, modules: [], tasks: [], submissions: [], grades: [], attendance: [], conduct: [], announcements: [], schedules: [], tramites: [], auditLogs: [], settings };
+  return { sections, staff, students, courses, assignments, modules: [], tasks: [], submissions: [], grades: [], attendance: [], conduct: [], announcements: [], schedules: [], tramites: [], auditLogs: [], settings };
 }
 
 // ==========================================
 // IMPLEMENTACIÓN DESARROLLO (SOLO ?env=dev)
 // ==========================================
+const SEED_FLAG = "portal_dev_seeded_v2";
 const devImpl = {
   _listeners: {},
   _docListeners: {},
@@ -85,12 +90,13 @@ const devImpl = {
   _user: JSON.parse(localStorage.getItem("portal_dev_user") || "null"),
 
   _ensureSeed() {
-    if (localStorage.getItem("portal_dev_seeded")) return;
+    if (localStorage.getItem(SEED_FLAG)) return;
+    Object.keys(localStorage).filter((k) => k.startsWith("portal_dev_") && k !== "portal_dev_user").forEach((k) => localStorage.removeItem(k));
     const seed = buildSeedData();
     Object.entries(seed).forEach(([col, rows]) => {
       localStorage.setItem("portal_dev_" + col, JSON.stringify(rows));
     });
-    localStorage.setItem("portal_dev_seeded", "1");
+    localStorage.setItem(SEED_FLAG, "1");
   },
   resetDevData() {
     Object.keys(localStorage).filter((k) => k.startsWith("portal_dev_")).forEach((k) => localStorage.removeItem(k));
@@ -106,7 +112,7 @@ const devImpl = {
     const map = {
       alumno: { uid: "demo-alumno", email: "alumno@colegio.edu.pe", name: "Mateo Silva Rojas", verified: true, demoRole: "alumno" },
       profesor: { uid: "demo-profesor", email: "matematicas@colegio.edu.pe", name: "Prof. Carlos Mendoza", verified: true, demoRole: "profesor" },
-      director: { uid: "demo-director", email: CONFIG.ownerEmail, name: "Dr. Ricardo Palma (Director)", verified: true, demoRole: "director" },
+      director: { uid: "demo-director", email: CONFIG.ownerEmail, name: "Dr. Ricardo Palma (Director)", verified: true, demoRole: "director", google: true },
       secretaria: { uid: "demo-secretaria", email: "secretaria@colegio.edu.pe", name: "Lic. Carmen Soto (Secretaría)", verified: true, demoRole: "secretaria" },
     };
     this._setUser(map[role] || map.alumno);
@@ -116,6 +122,8 @@ const devImpl = {
   async loginEmail(email) { this._setUser({ uid: "dev-" + email, email, name: email.split("@")[0], verified: true }); },
   async register(email, pass, name) { this._setUser({ uid: "dev-" + email, email, name: name || email, verified: true }); },
   async resetPassword() { return true; },
+  async refreshUser() { return this._user; },
+  async resendVerification() { return true; },
   _setUser(u) {
     this._user = u;
     if (u) localStorage.setItem("portal_dev_user", JSON.stringify(u));
@@ -129,22 +137,27 @@ const devImpl = {
   _setStore(col, rows) {
     localStorage.setItem("portal_dev_" + col, JSON.stringify(rows));
     if (this._listeners[col]) {
-      this._listeners[col].forEach(({ cb, where }) => {
-        const filtered = where ? rows.filter((r) => r[where[0]] === where[1]) : [...rows];
-        cb(filtered);
-      });
+      this._listeners[col].forEach((entry) => entry.cb(this._query(rows, entry.where, entry.opts)));
     }
     rows.forEach((r) => {
       const docKey = `${col}/${r.id}`;
       if (this._docListeners[docKey]) this._docListeners[docKey].forEach((cb) => cb(r));
     });
   },
-  watch(col, cb, where) {
+  _query(rows, where, opts) {
+    let out = where ? rows.filter((r) => r[where[0]] === where[1]) : [...rows];
+    if (opts && opts.orderBy) {
+      const [f, dir] = opts.orderBy;
+      out.sort((a, b) => (a[f] > b[f] ? 1 : a[f] < b[f] ? -1 : 0) * (dir === "desc" ? -1 : 1));
+    }
+    if (opts && opts.limit) out = out.slice(0, opts.limit);
+    return out;
+  },
+  watch(col, cb, where, onErr, opts) {
     if (!this._listeners[col]) this._listeners[col] = [];
-    const entry = { cb, where };
+    const entry = { cb, where, opts };
     this._listeners[col].push(entry);
-    let rows = this._getStore(col);
-    if (where) rows = rows.filter((r) => r[where[0]] === where[1]);
+    const rows = this._query(this._getStore(col), where, opts);
     setTimeout(() => cb(rows), 0);
     return () => { this._listeners[col] = this._listeners[col].filter((f) => f !== entry); };
   },
@@ -156,6 +169,7 @@ const devImpl = {
     setTimeout(() => cb(doc || null), 0);
     return () => { this._docListeners[docKey] = this._docListeners[docKey].filter((f) => f !== cb); };
   },
+  async list(col, where) { return this._query(this._getStore(col), where, null); },
   async set(col, id, payload) {
     const rows = this._getStore(col);
     const idx = rows.findIndex((r) => r.id === id);
@@ -163,6 +177,7 @@ const devImpl = {
     else rows.push({ ...payload, id });
     this._setStore(col, rows);
   },
+  async batchSet(ops) { for (const o of ops) await this.set(o.col, o.id, o.payload); },
   async remove(col, id) {
     const rows = this._getStore(col).filter((r) => r.id !== id);
     this._setStore(col, rows);
@@ -186,12 +201,18 @@ let cloudImpl = null;
 
 if (isCloud) {
   const base = "https://www.gstatic.com/firebasejs/10.12.2/";
-  const [appM, authM, fs, stM] = await Promise.all([
-    import(base + "firebase-app.js"),
-    import(base + "firebase-auth.js"),
-    import(base + "firebase-firestore.js"),
-    import(base + "firebase-storage.js"),
-  ]);
+  let appM, authM, fs, stM;
+  try {
+    [appM, authM, fs, stM] = await Promise.all([
+      import(base + "firebase-app.js"),
+      import(base + "firebase-auth.js"),
+      import(base + "firebase-firestore.js"),
+      import(base + "firebase-storage.js"),
+    ]);
+  } catch (e) {
+    document.body.innerHTML = '<div style="padding:40px;font-family:sans-serif;color:#eee;background:#0b101b;min-height:100vh"><h2>No se pudo cargar el portal</h2><p>Revisa tu conexión a internet y recarga la página.</p></div>';
+    throw e;
+  }
 
   const app = appM.initializeApp(CONFIG.firebase);
   const auth = authM.getAuth(app);
@@ -235,9 +256,22 @@ if (isCloud) {
       await authM.sendEmailVerification(cred.user);
     },
     async resetPassword(email) { await authM.sendPasswordResetEmail(auth, email); },
-    watch(col, cb, where, onErr) {
-      let q = fs.collection(db, col);
-      if (where) q = fs.query(q, fs.where(where[0], "==", where[1]));
+    // Tras verificar el correo hay que recargar al usuario y renovar el token (las reglas leen email_verified).
+    async refreshUser() {
+      if (!auth.currentUser) return null;
+      await auth.currentUser.reload();
+      await auth.currentUser.getIdToken(true);
+      return toUser(auth.currentUser);
+    },
+    async resendVerification() {
+      if (auth.currentUser) await authM.sendEmailVerification(auth.currentUser);
+    },
+    watch(col, cb, where, onErr, opts) {
+      const cs = [];
+      if (where) cs.push(fs.where(where[0], "==", where[1]));
+      if (opts && opts.orderBy) cs.push(fs.orderBy(opts.orderBy[0], opts.orderBy[1] || "asc"));
+      if (opts && opts.limit) cs.push(fs.limit(opts.limit));
+      const q = fs.query(fs.collection(db, col), ...cs);
       return fs.onSnapshot(q, (snap) => {
         cb(snap.docs.map((d) => ({ ...readDoc(d), id: d.id })));
       }, (err) => {
@@ -253,8 +287,21 @@ if (isCloud) {
         if (onErr) onErr(err);
       });
     },
+    async list(col, where) {
+      let q = fs.collection(db, col);
+      if (where) q = fs.query(q, fs.where(where[0], "==", where[1]));
+      const snap = await fs.getDocs(q);
+      return snap.docs.map((d) => ({ ...readDoc(d), id: d.id }));
+    },
     async set(col, id, payload) {
       await fs.setDoc(fs.doc(db, col, id), payload, { merge: true });
+    },
+    async batchSet(ops) {
+      for (let i = 0; i < ops.length; i += 400) {
+        const b = fs.writeBatch(db);
+        ops.slice(i, i + 400).forEach((o) => b.set(fs.doc(db, o.col, o.id), o.payload, { merge: true }));
+        await b.commit();
+      }
     },
     async remove(col, id) {
       await fs.deleteDoc(fs.doc(db, col, id));
@@ -288,9 +335,13 @@ export const data = {
   loginEmail: (e, p) => activeImpl.loginEmail(e, p),
   register: (e, p, n) => activeImpl.register(e, p, n),
   resetPassword: (e) => activeImpl.resetPassword(e),
-  watch: (c, cb, w, onErr) => activeImpl.watch(c, cb, w, onErr),
+  refreshUser: () => activeImpl.refreshUser(),
+  resendVerification: () => activeImpl.resendVerification(),
+  watch: (c, cb, w, onErr, opts) => activeImpl.watch(c, cb, w, onErr, opts),
   watchDoc: (c, id, cb, onErr) => activeImpl.watchDoc(c, id, cb, onErr),
+  list: (c, w) => activeImpl.list(c, w),
   set: (c, id, d) => activeImpl.set(c, id, d),
+  batchSet: (ops) => activeImpl.batchSet(ops),
   remove: (c, id) => activeImpl.remove(c, id),
   newId: () => activeImpl.newId(),
   stamp: () => activeImpl.stamp(),

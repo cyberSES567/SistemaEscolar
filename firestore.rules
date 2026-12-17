@@ -1,129 +1,370 @@
 rules_version = '2';
 
+// =============================================================================
+//  REGLAS DE FIRESTORE — Portal Colegio (SIGE Perú 2027)
+//
+//  MODO DE COMPATIBILIDAD vs. MODO ESTRICTO
+//  settings/school.strictMode
+//    false / ausente -> acepta los datos y el comportamiento anteriores
+//                       (ids aleatorios, notas con studentUid, profesores sin asignación).
+//    true            -> exige el modelo final:
+//                       * el profesor solo escribe en los cursos/secciones que tiene asignados
+//                       * ids deterministas (students/{correo}, attendance/{correo}_{fecha},
+//                         submissions/{taskId}_{correo})
+//                       * asistencia solo por tutor de la sección, secretaría o dirección
+//  Activar strictMode SOLO cuando se hayan creado las asignaciones y migrado los datos.
+//
+//  2FA del propietario: NO se exige aquí todavía. Se activará cuando el frontend
+//  llame a sendOwnerCode/verifyOwnerCode y refresque el token (getIdToken(true)).
+// =============================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // ---------------------------------------------------------------- identidad
     function signedIn() { return request.auth != null; }
     function me() { return request.auth.token.get('email', '').lower(); }
-    function verified() { return request.auth.token.get('email_verified', false) == true; }
-
+    function verified() {
+      return signedIn() && request.auth.token.get('email_verified', false) == true;
+    }
     function isOwner() {
-      return signedIn() && verified()
+      return verified()
         && me() == 'adminnegocio1923@gmail.com'
         && request.auth.token.firebase.sign_in_provider == 'google.com';
     }
 
-    function staffRef() { return /databases/$(database)/documents/staff/$(me()); }
+    function staffPath() { return /databases/$(database)/documents/staff/$(me()); }
     function hasStaff() {
-      return signedIn() && verified() && me() != ''
-        && exists(staffRef()) && get(staffRef()).data.active == true;
+      return verified() && me() != '' && exists(staffPath())
+        && get(staffPath()).data.get('active', true) == true;
     }
-    function role() { return get(staffRef()).data.role; }
+    function role() { return get(staffPath()).data.get('role', ''); }
 
     function isDirector()   { return isOwner() || (hasStaff() && role() == 'director'); }
     function isSecretaria() { return isDirector() || (hasStaff() && role() == 'secretaria'); }
     function isProfesor()   { return hasStaff() && role() == 'profesor'; }
     function isStaff()      { return isOwner() || hasStaff(); }
 
-    // Configuración institucional (año, periodos, trámites habilitados, horarios)
-    match /settings/{id} {
-      allow read: if signedIn();
-      allow write: if isDirector();
+    // ------------------------------------------------------ modo y asignaciones
+    function settingsPath() { return /databases/$(database)/documents/settings/school; }
+    function strict() {
+      return exists(settingsPath()) && get(settingsPath()).data.get('strictMode', false) == true;
     }
 
-    // Personal institucional (director, secretaria, profesor). Nadie modifica al dueño.
-    match /staff/{email} {
-      allow read: if signedIn() && (email == me() || isStaff());
-      allow write: if isDirector() && email != 'adminnegocio1923@gmail.com';
+    function assignmentPath(sectionId, courseId) {
+      return /databases/$(database)/documents/assignments/$(sectionId + '_' + courseId);
     }
-
-    // Perfiles de usuarios
-    match /users/{uid} {
-      allow read: if signedIn() && (uid == request.auth.uid || isSecretaria() || isProfesor());
-      allow write: if signedIn() && uid == request.auth.uid && request.resource.data.email == me();
-    }
-
-    // Estudiantes y matrículas
-    match /students/{id} {
-      allow read: if signedIn() && (isStaff() || resource.data.email == me() || resource.data.uid == request.auth.uid);
-      allow write: if isSecretaria();
-    }
-
-    // Secciones (1.º a 5.º Secundaria)
-    match /sections/{id} {
-      allow read: if signedIn();
-      allow write: if isDirector();
-    }
-
-    // Áreas curriculares, cursos y asignaciones docentes
-    match /courses/{id} {
-      allow read: if signedIn();
-      allow write: if isDirector();
-    }
-
-    // Módulos del Aula Virtual (LMS)
-    match /modules/{id} {
-      allow read: if signedIn();
-      allow write: if isDirector() || isProfesor();
-    }
-
-    // Tareas y entregas
-    match /tasks/{id} {
-      allow read: if signedIn();
-      allow write: if isDirector() || isProfesor();
-    }
-
-    match /submissions/{id} {
-      allow read: if signedIn() && (isStaff() || resource.data.studentUid == request.auth.uid);
-      allow create, update: if signedIn() && (
-        isProfesor() || isDirector() ||
-        (request.resource.data.studentUid == request.auth.uid && !request.resource.data.keys().hasAny(['grade', 'teacherComment']))
+    // El profesor "enseña" un curso en una sección si existe esa asignación a su nombre.
+    // En modo compatibilidad cualquier profesor activo conserva su permiso anterior.
+    function teaches(sectionId, courseId) {
+      return isProfesor() && (
+        !strict() ||
+        (exists(assignmentPath(sectionId, courseId))
+          && get(assignmentPath(sectionId, courseId)).data.teacherEmail == me())
       );
+    }
+    function sectionPath(sectionId) { return /databases/$(database)/documents/sections/$(sectionId); }
+    function tutorOf(sectionId) {
+      return exists(sectionPath(sectionId))
+        && get(sectionPath(sectionId)).data.get('tutorEmail', '') == me();
+    }
+    function taskPath(taskId) { return /databases/$(database)/documents/tasks/$(taskId); }
+    function teacherOfTask(taskId) {
+      return isProfesor() && (
+        !strict() ||
+        (exists(taskPath(taskId))
+          && teaches(get(taskPath(taskId)).data.sectionId, get(taskPath(taskId)).data.courseId))
+      );
+    }
+
+    // ------------------------------------------------------------- validaciones
+    function validScore(d) { return d.score is number && d.score >= 0 && d.score <= 20; }
+    function validPeriod(p) { return p in ['B1', 'B2', 'B3', 'B4']; }
+    // El registro apunta a un alumno: por correo (modelo nuevo) o, solo en compatibilidad, por studentUid.
+    function studentRefOk(d) {
+      return (strict()
+              && d.get('studentEmail', '') is string && d.get('studentEmail', '') != ''
+              && d.studentEmail == d.studentEmail.lower())
+          || (!strict() && (d.get('studentEmail', '') != '' || d.get('studentUid', '') != ''));
+    }
+    // El alumno es dueño del registro (modelo nuevo por correo; modelo antiguo por uid).
+    function ownsRecord() {
+      return resource.data.studentEmail == me() || resource.data.studentUid == request.auth.uid;
+    }
+
+    // ============================================================ COLECCIONES
+
+    // Configuración institucional (año, periodo, trámites, strictMode)
+    match /settings/{id} {
+      allow read: if verified();
+      allow create, update: if isDirector()
+        && request.resource.data.get('tramitesEnabled', false) is bool
+        && request.resource.data.get('strictMode', false) is bool;
+    }
+
+    // Personal. El dueño nunca se modifica. Solo el dueño crea/edita directores.
+    match /staff/{email} {
+      function validStaff() {
+        let d = request.resource.data;
+        return email == email.lower()
+          && d.email == email
+          && email != 'adminnegocio1923@gmail.com'
+          && d.role in ['profesor', 'secretaria', 'director']
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 120
+          && d.get('active', true) is bool
+          && (!('maxHours' in d) || (d.maxHours is int && d.maxHours >= 1 && d.maxHours <= 60));
+      }
+      function directorMayTouch() {
+        return request.resource.data.role != 'director'
+          && (resource == null || resource.data.get('role', '') != 'director');
+      }
+      allow read: if verified() && (email == me() || isStaff());
+      allow create, update: if validStaff() && (isOwner() || (isDirector() && directorMayTouch()));
+      allow delete: if email != 'adminnegocio1923@gmail.com'
+        && (isOwner() || (isDirector() && resource.data.get('role', '') != 'director'));
+    }
+
+    // Perfiles: hoy ninguna pantalla los usa; se limita al propio usuario.
+    match /users/{uid} {
+      allow read: if verified() && (uid == request.auth.uid || isSecretaria());
+      allow create, update: if verified() && uid == request.auth.uid
+        && request.resource.data.email == me()
+        && request.resource.data.keys().hasOnly(['email', 'name', 'photo', 'updatedAt']);
+    }
+
+    // Estudiantes. Modelo final: id = correo en minúsculas.
+    match /students/{id} {
+      function validStudent() {
+        let d = request.resource.data;
+        return d.email is string && d.email == d.email.lower() && d.email.matches('.+@.+')
+          && d.name is string && d.name.size() > 0
+          && d.sectionId is string
+          && d.get('active', true) is bool
+          && (!strict() || id == d.email);
+      }
+      allow read: if verified() && (isStaff() || resource.data.email == me());
+      allow create: if isSecretaria() && validStudent();
+      allow update: if isSecretaria() && validStudent()
+        && request.resource.data.email == resource.data.email;
       allow delete: if isDirector();
     }
 
-    // Evaluaciones y calificaciones (0-20)
+    // Secciones. id = grado + letra (ej. "3A"). tutorEmail opcional.
+    match /sections/{id} {
+      function validSection() {
+        let d = request.resource.data;
+        return d.gradeId is string && d.section is string
+          && id == d.gradeId + d.section
+          && d.get('tutorEmail', '') is string
+          && d.get('tutorEmail', '') == d.get('tutorEmail', '').lower();
+      }
+      allow read: if verified();
+      allow create, update: if isDirector() && validSection();
+      allow delete: if isDirector();
+    }
+
+    // Cursos (áreas curriculares). El docente ya NO va aquí: va en assignments.
+    match /courses/{id} {
+      allow read: if verified();
+      allow create, update: if isDirector()
+        && request.resource.data.name is string && request.resource.data.name.size() > 0
+        && request.resource.data.hoursPerWeek is number
+        && request.resource.data.hoursPerWeek >= 0 && request.resource.data.hoursPerWeek <= 20;
+      allow delete: if isDirector();
+    }
+
+    // Asignaciones docente × curso × sección. El id garantiza una sola por pareja.
+    match /assignments/{id} {
+      function validAssignment() {
+        let d = request.resource.data;
+        return d.sectionId is string && d.courseId is string && d.teacherEmail is string
+          && id == d.sectionId + '_' + d.courseId
+          && d.teacherEmail == d.teacherEmail.lower()
+          && exists(sectionPath(d.sectionId))
+          && exists(/databases/$(database)/documents/courses/$(d.courseId))
+          && exists(/databases/$(database)/documents/staff/$(d.teacherEmail))
+          && get(/databases/$(database)/documents/staff/$(d.teacherEmail)).data.get('role', '') == 'profesor'
+          && get(/databases/$(database)/documents/staff/$(d.teacherEmail)).data.get('active', true) == true;
+      }
+      allow read: if verified();
+      allow create, update: if isDirector() && validAssignment();
+      allow delete: if isDirector();
+    }
+
+    // Módulos del aula virtual
+    match /modules/{id} {
+      allow read: if verified();
+      allow create: if isDirector()
+        || teaches(request.resource.data.get('sectionId', ''), request.resource.data.get('courseId', ''));
+      allow update: if isDirector()
+        || (teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''))
+            && request.resource.data.sectionId == resource.data.sectionId
+            && request.resource.data.courseId == resource.data.courseId);
+      allow delete: if isDirector()
+        || teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''));
+    }
+
+    // Tareas
+    match /tasks/{id} {
+      allow read: if verified();
+      allow create: if isDirector()
+        || teaches(request.resource.data.get('sectionId', ''), request.resource.data.get('courseId', ''));
+      allow update: if isDirector()
+        || (teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''))
+            && request.resource.data.sectionId == resource.data.sectionId
+            && request.resource.data.courseId == resource.data.courseId);
+      allow delete: if isDirector()
+        || teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''));
+    }
+
+    // Entregas
+    match /submissions/{id} {
+      function studentCreate() {
+        let d = request.resource.data;
+        return verified()
+          && d.studentEmail == me()
+          && d.taskId is string && exists(taskPath(d.taskId))
+          && d.status == 'En revisión'
+          && d.keys().hasOnly(['taskId', 'taskTitle', 'studentEmail', 'studentUid', 'studentName',
+                               'answer', 'fileUrl', 'filePath', 'status', 'createdAt', 'updatedAt', 'sectionId', 'courseId'])
+          && d.createdAt == request.time
+          && d.get('answer', '') is string && d.get('answer', '').size() <= 5000
+          && (d.get('fileUrl', '') == ''
+              || d.fileUrl.matches('https://firebasestorage\\.googleapis\\.com/.*'))
+          && (!strict() || id == d.taskId + '_' + d.studentEmail);
+      }
+      // Reenvío del alumno solo mientras no esté calificada.
+      function studentResubmit() {
+        return verified()
+          && resource.data.studentEmail == me()
+          && resource.data.get('grade', null) == null
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['answer', 'fileUrl', 'filePath', 'updatedAt'])
+          && (request.resource.data.get('fileUrl', '') == ''
+              || request.resource.data.fileUrl.matches('https://firebasestorage\\.googleapis\\.com/.*'));
+      }
+      function teacherGrading() {
+        let d = request.resource.data;
+        return teacherOfTask(resource.data.taskId)
+          && d.diff(resource.data).affectedKeys()
+               .hasOnly(['grade', 'teacherComment', 'status', 'gradedAt', 'gradedBy'])
+          && (!('grade' in d) || (d.grade is number && d.grade >= 0 && d.grade <= 20));
+      }
+      allow read: if verified() && (isStaff() || ownsRecord());
+      allow create: if studentCreate();
+      allow update: if isDirector() || studentResubmit() || teacherGrading();
+      allow delete: if isDirector();
+    }
+
+    // Calificaciones 0–20
     match /grades/{id} {
-      allow read: if signedIn() && (isStaff() || resource.data.studentUid == request.auth.uid);
-      allow write: if isDirector() || (isProfesor() && request.resource.data.score >= 0 && request.resource.data.score <= 20);
+      function gradeOk() {
+        let d = request.resource.data;
+        return validScore(d) && validPeriod(d.period) && studentRefOk(d)
+          && d.courseId is string && d.sectionId is string
+          && d.evalName is string && d.evalName.size() > 0 && d.evalName.size() <= 120
+          && d.get('comment', '') is string && d.get('comment', '').size() <= 500;
+      }
+      // studentEmail solo puede AGREGARSE (migración), nunca cambiarse.
+      function sameTarget() {
+        return !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['studentUid', 'studentName', 'courseId', 'sectionId', 'period'])
+          && (!('studentEmail' in resource.data) || request.resource.data.studentEmail == resource.data.studentEmail);
+      }
+      allow read: if verified() && (isStaff() || ownsRecord());
+      allow create: if gradeOk()
+        && (isDirector() || teaches(request.resource.data.sectionId, request.resource.data.courseId));
+      allow update: if gradeOk() && sameTarget()
+        && (isDirector() || teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', '')));
+      allow delete: if isDirector()
+        || teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''));
     }
 
-    // Conducta (0-20 independiente, DS N.º 021-2026-MINEDU)
+    // Conducta 0–20: la registra Secretaría/Dirección; el profesor no la lee ni la escribe.
     match /conduct/{id} {
-      allow read: if signedIn() && (isStaff() || resource.data.studentUid == request.auth.uid);
-      allow write: if isSecretaria() || isProfesor();
+      allow read: if verified() && (isSecretaria() || ownsRecord());
+      allow create, update: if isSecretaria()
+        && validScore(request.resource.data)
+        && validPeriod(request.resource.data.period)
+        && studentRefOk(request.resource.data)
+        && request.resource.data.get('observation', '') is string;
+      allow delete: if isDirector();
     }
 
-    // Asistencia (sin duplicados por sesión/fecha/estudiante)
+    // Asistencia diaria. En modo estricto: id = correo_fecha (sin duplicados) y solo tutor/secretaría.
     match /attendance/{id} {
-      allow read: if signedIn() && (isStaff() || resource.data.studentUid == request.auth.uid);
-      allow write: if isSecretaria() || isProfesor();
+      function attOk() {
+        let d = request.resource.data;
+        return d.status in ['Presente', 'Ausente', 'Tardanza', 'Justificado']
+          && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && d.sectionId is string
+          && studentRefOk(d)
+          && (!strict() || id == d.studentEmail + '_' + d.date);
+      }
+      function mayWrite(sectionId) {
+        return isSecretaria() || (isProfesor() && (!strict() || tutorOf(sectionId)));
+      }
+      function sameTarget() {
+        return !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['studentUid', 'studentName', 'sectionId', 'date'])
+          && (!('studentEmail' in resource.data) || request.resource.data.studentEmail == resource.data.studentEmail);
+      }
+      allow read: if verified() && (isStaff() || ownsRecord());
+      allow create: if attOk() && mayWrite(request.resource.data.sectionId);
+      allow update: if attOk() && sameTarget() && mayWrite(resource.data.get('sectionId', ''));
+      allow delete: if mayWrite(resource.data.get('sectionId', ''));
     }
 
     // Horarios publicados
     match /schedules/{id} {
-      allow read: if signedIn();
+      allow read: if verified();
       allow write: if isDirector();
     }
 
-    // Anuncios institucionales
+    // Comunicados
     match /announcements/{id} {
-      allow read: if signedIn();
-      allow write: if isSecretaria();
+      allow read: if verified();
+      allow create, update: if isSecretaria()
+        && request.resource.data.title is string && request.resource.data.title.size() > 0
+        && request.resource.data.body is string && request.resource.data.body.size() > 0;
+      allow delete: if isSecretaria();
     }
 
-    // Trámites académicos
+    // Trámites: el alumno solo puede crear si el director habilitó el módulo.
     match /tramites/{id} {
-      allow read: if signedIn() && (isSecretaria() || resource.data.studentUid == request.auth.uid);
-      allow create: if signedIn() && request.resource.data.studentUid == request.auth.uid && request.resource.data.status == 'Pendiente';
-      allow update: if isSecretaria();
+      allow read: if verified() && (isSecretaria() || ownsRecord());
+      allow create: if verified()
+        && request.resource.data.studentEmail == me()
+        && request.resource.data.status == 'Pendiente'
+        && request.resource.data.type in ['Constancia de Estudios', 'Certificado Oficial de Notas', 'Rectificación de Datos']
+        && request.resource.data.detail is string && request.resource.data.detail.size() <= 500
+        && exists(settingsPath())
+        && get(settingsPath()).data.get('tramitesEnabled', false) == true;
+      allow update: if isSecretaria()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'resolvedAt', 'resolvedBy', 'note'])
+        && request.resource.data.status in ['Pendiente', 'En proceso', 'Aprobado', 'Rechazado'];
+      allow delete: if isDirector();
     }
 
-    // Auditoría de operaciones administrativas
+    // Auditoría: solo se agrega, con identidad y hora impuestas por el servidor.
     match /auditLogs/{id} {
       allow read: if isDirector();
-      allow create: if isSecretaria();
+      allow create: if isSecretaria()
+        && request.resource.data.actorEmail == me()
+        && request.resource.data.at == request.time
+        && request.resource.data.actorRole in ['director', 'secretaria', 'profesor']
+        && request.resource.data.keys().hasOnly(['actorEmail', 'actorRole', 'action', 'target', 'at', 'dateStr']);
       allow update, delete: if false;
+    }
+
+    // Códigos 2FA: solo Cloud Functions (Admin SDK ignora estas reglas).
+    match /owner_codes/{id} {
+      allow read, write: if false;
+    }
+
+    // Todo lo demás, denegado.
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

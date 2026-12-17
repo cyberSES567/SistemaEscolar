@@ -191,6 +191,6 @@ export const CONFIG = {
     breakDurationMin: 25,
   },
   shifts: {
-    tarde: { label: "Turno Tarde (12:30 – 18:30)", startTime: "12:30", hourDurationMin: 45, blocksPerDay: 7, breakAfterBlock: 4, breakDurationMin: 25 },
+    tarde: { label: "Turno Tarde (12:30 – 18:10)", startTime: "12:30", hourDurationMin: 45, blocksPerDay: 7, breakAfterBlock: 4, breakDurationMin: 25 },
   },
 };

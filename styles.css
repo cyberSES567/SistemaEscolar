@@ -98,3 +98,13 @@ th{color:var(--accent2);font-size:.74rem;text-transform:uppercase;letter-spacing
   body{background:#fff;color:#000;padding:0}
   .card{border:1px solid #ccc;background:#fff;color:#000}
 }
+
+/* gestión: casillas, carga docente */
+.chk{display:inline-flex;gap:6px;align-items:center;margin-right:12px;font-size:.84rem;color:var(--text);white-space:nowrap}
+.chk input{width:auto;margin:0}
+.prog.over{border-color:rgba(248,113,113,.6)}
+.prog.over>span{background:linear-gradient(90deg,var(--warn),var(--bad))}
+td select,td input{min-width:0}
+form.row .lbl{margin:0}
+.alert ul{padding:0}
+@media(max-width:640px){.wrap{padding:14px 10px}.tabs button{min-width:84px;padding:12px 8px}.sheet{padding:16px}}
