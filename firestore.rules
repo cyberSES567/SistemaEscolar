@@ -272,9 +272,13 @@ service cloud.firestore {
       }
       allow read: if verified() && (isStaff() || ownsRecord());
       allow create: if gradeOk()
-        && (isDirector() || teaches(request.resource.data.sectionId, request.resource.data.courseId));
+        && (isDirector()
+            || (teaches(request.resource.data.sectionId, request.resource.data.courseId)
+                && request.resource.data.get('teacherEmail', '') == me()));
       allow update: if gradeOk() && sameTarget()
-        && (isDirector() || teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', '')));
+        && (isDirector()
+            || (teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''))
+                && request.resource.data.get('teacherEmail', '') == me()));
       allow delete: if isDirector()
         || teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''));
     }
@@ -314,10 +318,16 @@ service cloud.firestore {
       allow delete: if mayWrite(resource.data.get('sectionId', ''));
     }
 
-    // Horarios publicados
+    // Horarios publicados (independientes por sección)
     match /schedules/{id} {
       allow read: if verified();
-      allow write: if isDirector();
+      allow create, update: if isDirector() && (
+        id == '_meta'
+        || (exists(sectionPath(id))
+            && request.resource.data.sectionId == id
+            && request.resource.data.entries is list)
+      );
+      allow delete: if isDirector();
     }
 
     // Comunicados
@@ -346,13 +356,14 @@ service cloud.firestore {
       allow delete: if isDirector();
     }
 
-    // Auditoría: solo se agrega, con identidad y hora impuestas por el servidor.
+    // Auditoría: solo se agrega, con identidad, rol real y hora impuestas por el servidor.
     match /auditLogs/{id} {
       allow read: if isDirector();
-      allow create: if isSecretaria()
+      allow create: if isStaff()
         && request.resource.data.actorEmail == me()
         && request.resource.data.at == request.time
-        && request.resource.data.actorRole in ['director', 'secretaria', 'profesor']
+        && ((isDirector() && request.resource.data.actorRole == 'director')
+            || (hasStaff() && request.resource.data.actorRole == role()))
         && request.resource.data.keys().hasOnly(['actorEmail', 'actorRole', 'action', 'target', 'at', 'dateStr']);
       allow update, delete: if false;
     }

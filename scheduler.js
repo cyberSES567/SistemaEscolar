@@ -105,7 +105,7 @@ export function generateSmartSchedule({ sections, courses, assignments = [], tea
     const cnt = {};
     jobs.forEach((j) => { cnt[j.key] = Array(D).fill(0); });
 
-    const tSlot = (e, d, b) => !e || (info[e].avail.includes(d) && !teaGrid[e][d][b]);
+    const tSlot = (e, d, b) => !e || (info[e].known && info[e].active && info[e].avail.includes(d) && !teaGrid[e][d][b]);
     const canNew = (j, d, b) =>
       !secGrid[j.sec.id][d][b] && cnt[j.key][d] < MAX_PER_DAY && tSlot(j.email, d, b) &&
       (!j.email || teaHours[j.email] < info[j.email].max);
@@ -240,7 +240,9 @@ export function generateSmartSchedule({ sections, courses, assignments = [], tea
     let reason = "No hay bloques libres sin cruces. Reduce la carga del docente o asigna otro docente.";
     if (j.email) {
       const inf = info[j.email];
-      if (assignedTotal[j.email] > inf.max) {
+      if (!inf.known || !inf.active) {
+        reason = `${j.teacherName || j.email} no existe o está inactivo. Reasigna la materia.`;
+      } else if (assignedTotal[j.email] > inf.max) {
         reason = `${j.teacherName || j.email} tiene ${assignedTotal[j.email]} h asignadas y su máximo es ${inf.max} h.`;
       } else if (inf.avail.length * B < assignedTotal[j.email]) {
         reason = `${j.teacherName || j.email} solo está disponible ${inf.avail.length} día(s) y no alcanza para sus ${assignedTotal[j.email]} h.`;

@@ -1,6 +1,7 @@
 import { CONFIG } from "./config.js";
 import { data, isCloud, isDevMode } from "./data.js";
 import { buildTimeSlots, generateSmartSchedule } from "./scheduler.js";
+import { toMinutes, validateAssignment, validateScheduleEntry, validateGradeWrite } from "./validators.js";
 
 /* ====================== utilidades ====================== */
 const $app = document.getElementById("app");
@@ -91,7 +92,10 @@ const S = {
   selectedCourse: "",
   selectedSection: "",
   profAsg: "",
+  profPeriod: "",
+  asgView: "section",
   asgSection: "",
+  asgTeacher: "",
   studFilter: "",
   schedSection: "",
   schedTeacher: "",
@@ -104,8 +108,8 @@ const S = {
 
 function resetState() {
   Object.assign(S, EMPTY(), {
-    role: null, tab: null, periodFilter: null, selectedCourse: "", selectedSection: "", profAsg: "",
-    asgSection: "", studFilter: "", schedSection: "", schedTeacher: "", draft: null, busy: false, errCols: [], diag: null,
+    role: null, tab: null, periodFilter: null, selectedCourse: "", selectedSection: "", profAsg: "", profPeriod: "",
+    asgView: "section", asgSection: "", asgTeacher: "", studFilter: "", schedSection: "", schedTeacher: "", draft: null, busy: false, errCols: [], diag: null,
     schoolSettings: { tramitesEnabled: false, strictMode: false, academicYear: CONFIG.academicYear, activePeriod: "B1" },
   });
 }
@@ -170,7 +174,7 @@ function resetForm(form) {
 /* ====================== navegación ====================== */
 const NAV = {
   alumno: [["inicio", "Inicio"], ["aula", "Aula Virtual"], ["horario", "Horario"], ["notas", "Notas"], ["tramites", "Trámites"]],
-  profesor: [["inicio", "Inicio"], ["cursos", "Módulos"], ["tareas", "Tareas"], ["notas", "Notas"], ["asistencia", "Asistencia"], ["horario", "Horario"], ["reportes", "Reportes"]],
+  profesor: [["inicio", "Inicio"], ["alumnos", "Mis Alumnos"], ["cursos", "Módulos"], ["tareas", "Tareas"], ["notas", "Notas"], ["asistencia", "Asistencia"], ["horario", "Horario"], ["reportes", "Reportes"]],
   director: [["inicio", "Dashboard"], ["colegio", "Colegio"], ["docentes", "Docentes"], ["asignaciones", "Asignaciones"], ["alumnos", "Alumnos"], ["horarios", "Horarios"], ["ajustes", "Ajustes"], ["auditoria", "Auditoría"]],
   secretaria: [["inicio", "Inicio"], ["alumnos", "Matrículas"], ["conducta", "Conducta"], ["tramites", "Trámites"], ["comunicados", "Comunicados"]],
 };
@@ -421,19 +425,54 @@ function currentClassForSection(sectionId) {
   return { status: "none", msg: "Jornada escolar finalizada por hoy." };
 }
 
-function scheduleGrid(entries, mode) {
+function allPublishedEntries() {
+  return S.schedules.filter((s) => s.id !== "_meta" && s.id !== "published").flatMap((s) => s.entries || []);
+}
+
+function scheduleGrid(entries, mode, { editable = false } = {}) {
   const { days, slots } = buildTimeSlots(schedCfg());
+  const stdKeys = new Set(slots.filter((s) => !s.isBreak).map((s) => `${s.start}-${s.end}`));
+  const hasCustom = entries.some((e) => !stdKeys.has(`${e.start}-${e.end}`));
+
+  if (!hasCustom) {
+    return `<div class="card tbl-wrap"><table>
+      <thead><tr><th>Hora</th>${days.map((d) => `<th>${d}</th>`).join("")}</tr></thead>
+      <tbody>${slots.map((sl) => {
+        if (sl.isBreak) return `<tr><td class="sched-break">${sl.label}</td><td colspan="${days.length}" class="sched-break">RECREO</td></tr>`;
+        return `<tr><td><b>${sl.start}–${sl.end}</b></td>${days.map((_, d) => {
+          const cellEntries = entries.filter((x) => Number(x.dayIdx) === d && (Number(x.block) === sl.block || (x.start === sl.start && x.end === sl.end)));
+          if (!cellEntries.length) return "<td>—</td>";
+          return `<td>${cellEntries.map((e) => renderSchedCell(e, mode, editable)).join("")}</td>`;
+        }).join("")}</tr>`;
+      }).join("")}</tbody></table></div>`;
+  }
+
+  // Vista con intervalos personalizados ordenados cronológicamente
+  const timeRows = [];
+  const seen = new Set();
+  [...entries]
+    .sort((a, b) => (toMinutes(a.start) ?? 0) - (toMinutes(b.start) ?? 0) || (toMinutes(a.end) ?? 0) - (toMinutes(b.end) ?? 0))
+    .forEach((e) => {
+      const k = `${e.start}-${e.end}`;
+      if (!seen.has(k)) { seen.add(k); timeRows.push({ start: e.start, end: e.end }); }
+    });
+
   return `<div class="card tbl-wrap"><table>
-    <thead><tr><th>Hora</th>${days.map((d) => `<th>${d}</th>`).join("")}</tr></thead>
-    <tbody>${slots.map((sl) => {
-      if (sl.isBreak) return `<tr><td class="sched-break">${sl.label}</td><td colspan="${days.length}" class="sched-break">RECREO</td></tr>`;
-      return `<tr><td><b>${sl.start}–${sl.end}</b></td>${days.map((_, d) => {
-        const e = entries.find((x) => x.dayIdx === d && Number(x.block) === sl.block);
-        if (!e) return "<td>—</td>";
-        const sub = mode === "teacher" ? `Sección ${esc(e.sectionId)}` : esc(e.teacherName || "Sin docente");
-        return `<td><div class="sched-cell"><b>${esc(e.courseName)}</b><div class="muted" style="font-size:.72rem">${sub}</div></div></td>`;
-      }).join("")}</tr>`;
-    }).join("")}</tbody></table></div>`;
+    <thead><tr><th>Horario</th>${days.map((d) => `<th>${d}</th>`).join("")}</tr></thead>
+    <tbody>${timeRows.map((tr) => `<tr><td><b>${esc(tr.start)}–${esc(tr.end)}</b></td>${days.map((_, d) => {
+      const cellEntries = entries.filter((x) => Number(x.dayIdx) === d && x.start === tr.start && x.end === tr.end);
+      if (!cellEntries.length) return "<td>—</td>";
+      return `<td>${cellEntries.map((e) => renderSchedCell(e, mode, editable)).join("")}</td>`;
+    }).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+
+function renderSchedCell(e, mode, editable) {
+  const sub = mode === "teacher" ? `Sección ${esc(e.sectionId)}` : esc(e.teacherName || "Sin docente");
+  const room = e.room ? ` · ${esc(e.room)}` : "";
+  const btns = editable
+    ? `<div style="margin-top:4px;display:flex;gap:4px"><button class="btn sm ghost" style="padding:2px 6px;font-size:.7rem" data-act="editSchedEntry" data-section="${esc(e.sectionId)}" data-id="${esc(e.id)}" title="Editar bloque">✏️</button><button class="btn sm bad" style="padding:2px 6px;font-size:.7rem" data-act="delSchedEntry" data-section="${esc(e.sectionId)}" data-id="${esc(e.id)}" title="Eliminar bloque">🗑️</button></div>`
+    : "";
+  return `<div class="sched-cell" style="margin-bottom:4px"><b>${esc(e.courseName)}</b><div class="muted" style="font-size:.72rem">${sub}${room}</div>${btns}</div>`;
 }
 
 /* ====================== vistas comunes ====================== */
@@ -522,16 +561,23 @@ function alumnoInicio(stu) {
   const avgs = courseAverages(S.grades);
   const general = avg(avgs.map((a) => a.avg));
   const recent = [...S.grades].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 5);
+  const secInfo = S.sections.find((s) => s.id === stu.sectionId);
+  const myCourses = S.assignments
+    .filter((a) => a.sectionId === stu.sectionId)
+    .sort((a, b) => String(a.courseName).localeCompare(String(b.courseName), "es"));
 
   return `
     <div class="grid2" style="margin-bottom:16px">
       <div class="card">
         <span class="chip ok">${esc(stu.gradeId)}.º Secundaria · Sección ${esc(stu.section)}</span>
+        ${secInfo?.room ? `<span class="chip blue" style="margin-left:6px">${esc(secInfo.room)}</span>` : ""}
         <h2 style="margin-top:8px">¡Bienvenido, ${esc(stu.name)}!</h2>
         <p class="muted" style="text-transform:capitalize">${esc(fechaStr)} · Código: ${esc(stu.code)}</p>
+        <p class="muted" style="margin-top:4px">Tutor: <b>${esc(secInfo?.tutorName || secInfo?.tutorEmail || "Por asignar")}</b>${stu.guardian ? ` · Apoderado: ${esc(stu.guardian)}` : ""}</p>
         <div class="grid4" style="margin-top:14px">
           <div class="kpi"><span class="muted">Promedio general</span><b>${general ?? "—"}${general != null ? " / 20" : ""}</b></div>
           <div class="kpi"><span class="muted">Asistencia</span><b>${attPct != null ? attPct + "%" : "—"}</b></div>
+          <div class="kpi"><span class="muted">Asignaturas</span><b>${myCourses.length}</b></div>
           <div class="kpi"><span class="muted">Tareas de mi sección</span><b>${S.tasks.length}</b></div>
         </div>
       </div>
@@ -542,6 +588,14 @@ function alumnoInicio(stu) {
           <p class="muted">${esc(clsNow.entry.start)} – ${esc(clsNow.entry.end)} · ${esc(clsNow.entry.room)} · ${esc(clsNow.entry.teacherName || "Sin docente")}</p>` : `<p class="muted">${esc(clsNow.msg)}</p>`}
         <button class="btn sm ghost" style="margin-top:10px" data-act="tab" data-t="horario">Ver horario completo</button>
       </div>
+    </div>
+    <h3 class="sec">Mis asignaturas y profesores (${esc(stu.sectionId)})</h3>
+    <div style="margin-bottom:16px">
+      ${tbl(["Asignatura", "Profesor responsable", "Horas/sem", "Promedio"], myCourses.map((c) => {
+        const cAvg = avgs.find((x) => x.name === c.courseName)?.avg ?? null;
+        const b = gradeBand(cAvg);
+        return `<tr><td><b>${esc(c.courseName)}</b></td><td>${esc(c.teacherName || "Por asignar")}</td><td>${asgHours(c)} h</td><td>${cAvg !== null ? `<span class="chip ${b.cls}">${cAvg} / 20</span>` : `<span class="muted">—</span>`}</td></tr>`;
+      }).join(""))}
     </div>
     <h3 class="sec">Anuncios institucionales</h3>
     <div class="stack" style="margin-bottom:16px">
@@ -599,19 +653,33 @@ function alumnoHorario(stu) {
   return `<h2>Horario Semanal — Sección ${esc(stu.sectionId)}</h2><div style="margin-top:12px">${scheduleGrid(sched.entries, "section")}</div>`;
 }
 
-function alumnoNotas() {
+function alumnoNotas(stu) {
   const period = S.periodFilter || activePeriod();
-  const myGrades = S.grades.filter((g) => g.period === period).sort((a, b) => String(a.courseName).localeCompare(String(b.courseName), "es"));
+  const myGrades = S.grades
+    .filter((g) => period === "all" || g.period === period)
+    .sort((a, b) => String(a.courseName).localeCompare(String(b.courseName), "es") || (b.createdAt || 0) - (a.createdAt || 0));
   const avgs = courseAverages(myGrades);
+  const general = avg(avgs.map((a) => a.avg));
+  const asgs = S.assignments.filter((a) => a.sectionId === stu.sectionId);
+  const teacherForCourse = (courseName) => asgs.find((a) => a.courseName === courseName)?.teacherName || "Por asignar";
+
   return `
     <div class="row" style="align-items:center;margin-bottom:12px">
-      <h2>Libreta de Notas ${S.schoolSettings.academicYear || ""} (Escala 0–20)</h2>
-      <select data-change="periodFilter" style="max-width:200px">${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select>
+      <h2>Libreta de Notas ${S.schoolSettings.academicYear || ""} (Escala 0–20 · Mín. ${CONFIG.gradingScale.passing})</h2>
+      <select data-change="periodFilter" style="max-width:210px"><option value="all" ${period === "all" ? "selected" : ""}>Todos los periodos</option>${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select>
     </div>
-    <h3 class="sec">Promedio por curso</h3>
-    ${tbl(["Curso", "Evaluaciones", "Promedio", "Rendimiento"], avgs.map((a) => { const b = gradeBand(a.avg); return `<tr><td><b>${esc(a.name)}</b></td><td>${a.n}</td><td><b>${a.avg} / 20</b></td><td><span class="chip ${b.cls}">${b.label}</span></td></tr>`; }).join(""))}
+    ${general !== null ? `<div class="card" style="margin-bottom:14px"><div class="row" style="align-items:center"><div><b>Promedio general del periodo</b><p class="muted">Escala vigesimal 0 a 20 (aprobatorio ≥ ${CONFIG.gradingScale.passing})</p></div><div style="text-align:right"><span class="chip ${gradeBand(general).cls}">${general} / 20 · ${general >= CONFIG.gradingScale.passing ? "Aprobado" : "Desaprobado"}</span></div></div></div>` : ""}
+    <h3 class="sec">Promedio por asignatura</h3>
+    ${tbl(["Asignatura", "Profesor", "Evaluaciones", "Promedio", "Estado"], avgs.map((a) => {
+      const b = gradeBand(a.avg);
+      const passed = a.avg >= CONFIG.gradingScale.passing;
+      return `<tr><td><b>${esc(a.name)}</b></td><td class="muted">${esc(teacherForCourse(a.name))}</td><td>${a.n}</td><td><b>${a.avg} / 20</b></td><td><span class="chip ${b.cls}">${passed ? "Aprobado" : "Desaprobado"} · ${b.label}</span></td></tr>`;
+    }).join(""))}
     <h3 class="sec">Detalle de evaluaciones</h3>
-    ${tbl(["Curso", "Evaluación", "Nota", "Comentario docente"], myGrades.map((g) => `<tr><td><b>${esc(g.courseName)}</b></td><td>${esc(g.evalName)}</td><td><b>${g.score} / 20</b></td><td class="muted">${esc(g.comment || "—")}</td></tr>`).join(""))}
+    ${tbl(["Asignatura", "Periodo", "Evaluación", "Tipo", "Nota", "Profesor", "Comentario docente"], myGrades.map((g) => {
+      const b = gradeBand(g.score);
+      return `<tr><td><b>${esc(g.courseName)}</b></td><td>${esc(g.period)}</td><td>${esc(g.evalName)}</td><td class="muted">${esc(g.category || "—")}</td><td><span class="chip ${b.cls}">${g.score} / 20</span></td><td class="muted">${esc(g.teacherName || teacherForCourse(g.courseName))}</td><td class="muted">${esc(g.comment || "—")}</td></tr>`;
+    }).join(""))}
     <h3 class="sec">Registro independiente de conducta</h3>
     <div class="stack">
       ${S.conduct.map((c) => { const b = gradeBand(c.score); return `<div class="card"><div class="row" style="align-items:center"><b>Conducta · ${esc(c.period)}</b><span class="chip ${b.cls}">${c.score}/20</span></div><p class="muted" style="margin-top:6px">${esc(c.observation)}</p></div>`; }).join("") || `<div class="empty">Sin registros de conducta.</div>`}
@@ -635,7 +703,38 @@ function alumnoTramites() {
 
 /* ====================== PANEL DEL PROFESOR ====================== */
 function profesorView() {
-  return ({ inicio: profInicio, cursos: profCursos, tareas: profTareas, notas: profNotas, asistencia: profAsistencia, horario: profHorario, reportes: profReportes }[S.tab] || profInicio)();
+  return ({ inicio: profInicio, alumnos: profAlumnos, cursos: profCursos, tareas: profTareas, notas: profNotas, asistencia: profAsistencia, horario: profHorario, reportes: profReportes }[S.tab] || profInicio)();
+}
+
+function profAlumnos() {
+  const mine = myAsg();
+  if (!mine.length) return noAsg();
+  const a = mine.find((x) => x.id === S.profAsg) || mine[0];
+  const students = S.students.filter((s) => s.sectionId === a.sectionId && s.active !== false).sort(byName);
+  const period = S.profPeriod || activePeriod();
+  const secGrades = S.grades.filter((g) => g.courseId === a.courseId && g.sectionId === a.sectionId && (period === "all" || g.period === period));
+
+  return `
+    <div class="row" style="align-items:center;margin-bottom:12px">
+      <h2>Mis Alumnos — ${esc(a.courseName)} (${esc(a.sectionId)})</h2>
+      <select data-change="profPeriod" style="max-width:200px"><option value="all" ${period === "all" ? "selected" : ""}>Todos los periodos</option>${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select>
+    </div>
+    ${asgSelect()}
+    ${tbl(["Código", "Alumno", "Correo", "Apoderado", "Evaluaciones", "Promedio (0–20)", "Estado"], students.map((st) => {
+      const stGrades = secGrades.filter((g) => lower(g.studentEmail) === lower(st.email));
+      const av = avg(stGrades.map((g) => g.score));
+      const b = gradeBand(av);
+      const passed = av !== null && av >= CONFIG.gradingScale.passing;
+      return `<tr>
+        <td>${esc(st.code || "—")}</td>
+        <td><b>${esc(st.name)}</b></td>
+        <td class="muted">${esc(st.email)}</td>
+        <td class="muted">${esc(st.guardian || "—")}</td>
+        <td>${stGrades.length}</td>
+        <td><b>${av !== null ? `${av} / 20` : "—"}</b></td>
+        <td>${av !== null ? `<span class="chip ${b.cls}">${passed ? "Aprobado" : "Desaprobado"} · ${b.label}</span>` : `<span class="muted">Sin notas</span>`}</td>
+      </tr>`;
+    }).join(""))}`;
 }
 
 function asgSelect() {
@@ -702,14 +801,22 @@ function profNotas() {
   if (!mine.length) return noAsg();
   const a = mine.find((x) => x.id === S.profAsg) || mine[0];
   const students = S.students.filter((s) => s.sectionId === a.sectionId && s.active !== false).sort(byName);
-  const rows = S.grades.filter((g) => g.courseId === a.courseId && g.sectionId === a.sectionId).sort((x, y) => String(x.studentName).localeCompare(String(y.studentName), "es") || (y.createdAt || 0) - (x.createdAt || 0));
+  const period = S.profPeriod || activePeriod();
+  const allCourseGrades = S.grades.filter((g) => g.courseId === a.courseId && g.sectionId === a.sectionId);
+  const rows = allCourseGrades
+    .filter((g) => period === "all" || g.period === period)
+    .sort((x, y) => String(x.studentName).localeCompare(String(y.studentName), "es") || (y.createdAt || 0) - (x.createdAt || 0));
+
   return `
-    <h2>Registro de Notas (0–20)</h2>
+    <div class="row" style="align-items:center;margin-bottom:8px">
+      <h2>Registro de Notas (0–20 · Mín. aprobatoria ${CONFIG.gradingScale.passing})</h2>
+      <select data-change="profPeriod" style="max-width:200px"><option value="all" ${period === "all" ? "selected" : ""}>Todos los periodos</option>${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select>
+    </div>
     ${asgSelect()}
     <div class="card" style="margin:12px 0">
       <form data-form="saveGrades" class="stack">
         <div class="row" style="align-items:end">
-          <label class="lbl">Periodo<select name="period">${opts(CONFIG.periods.map((p) => [p.id, p.name]), activePeriod())}</select></label>
+          <label class="lbl">Periodo<select name="period">${opts(CONFIG.periods.map((p) => [p.id, p.name]), period === "all" ? activePeriod() : period)}</select></label>
           <label class="lbl">Evaluación<input name="evalName" required maxlength="120" placeholder="Ej. Examen parcial"></label>
           <label class="lbl">Tipo<select name="category">${opts(CONFIG.evalCategories.map((c) => [c, c]), "Práctica calificada")}</select></label>
         </div>
@@ -720,8 +827,19 @@ function profNotas() {
         <p class="muted">Deja en blanco a quienes no rindieron. Si repites el nombre de la evaluación en el mismo periodo, se actualiza la nota existente.</p>` : `<div class="empty">No hay alumnos activos en la sección ${esc(a.sectionId)}.</div>`}
       </form>
     </div>
-    <h3 class="sec">Notas registradas — ${esc(a.courseName)} · ${esc(a.sectionId)}</h3>
-    ${tbl(["Alumno", "Periodo", "Evaluación", "Nota", "Comentario", ""], rows.map((g) => `<tr><td>${esc(g.studentName)}</td><td>${esc(g.period)}</td><td>${esc(g.evalName)}</td><td><b>${g.score}/20</b></td><td class="muted">${esc(g.comment || "—")}</td><td><button class="btn sm bad" data-act="delGrade" data-id="${esc(g.id)}">Borrar</button></td></tr>`).join(""))}`;
+    <h3 class="sec">Promedios — ${esc(a.courseName)} · ${esc(a.sectionId)}</h3>
+    ${tbl(["Alumno", "Evaluaciones", "Promedio", "Estado"], students.map((st) => {
+      const sg = rows.filter((g) => lower(g.studentEmail) === lower(st.email));
+      const av = avg(sg.map((g) => g.score));
+      const b = gradeBand(av);
+      return `<tr><td><b>${esc(st.name)}</b></td><td>${sg.length}</td><td><b>${av !== null ? `${av} / 20` : "—"}</b></td><td>${av !== null ? `<span class="chip ${b.cls}">${av >= CONFIG.gradingScale.passing ? "Aprobado" : "Desaprobado"} · ${b.label}</span>` : `<span class="muted">Sin notas</span>`}</td></tr>`;
+    }).join(""))}
+    <h3 class="sec">Historial de calificaciones — ${esc(a.courseName)} · ${esc(a.sectionId)}</h3>
+    ${tbl(["Alumno", "Periodo", "Evaluación", "Tipo", "Nota", "Comentario", ""], rows.map((g) => {
+      const b = gradeBand(g.score);
+      return `<tr><td>${esc(g.studentName)}</td><td>${esc(g.period)}</td><td>${esc(g.evalName)}</td><td class="muted">${esc(g.category || "—")}</td><td><span class="chip ${b.cls}">${g.score}/20</span></td><td class="muted">${esc(g.comment || "—")}</td>
+        <td style="white-space:nowrap"><button class="btn sm ghost" data-act="editGrade" data-id="${esc(g.id)}">Editar</button> <button class="btn sm bad" data-act="delGrade" data-id="${esc(g.id)}">Borrar</button></td></tr>`;
+    }).join(""))}`;
 }
 
 function profAsistencia() {
@@ -854,10 +972,12 @@ function dirDocentes() {
       const editable = t.role !== "director" || owner;
       const load = teacherLoad(t.email);
       const max = teacherMax(t);
+      const tAsgs = S.assignments.filter((a) => lower(a.teacherEmail) === lower(t.email));
+      const tSecs = new Set(tAsgs.map((a) => a.sectionId)).size;
       const avail = Array.isArray(t.availability) ? t.availability : [0, 1, 2, 3, 4];
       return `<div class="card"><form data-form="saveStaff" data-id="${esc(t.id)}" class="stack">
         <div class="row" style="align-items:center"><div><b>${esc(t.name)}</b> <span class="chip">${esc(t.role)}</span> ${t.active === false ? `<span class="chip bad">Inactivo</span>` : ""}<div class="muted">${esc(t.email)}</div></div>
-          ${t.role === "profesor" ? `<div><span class="muted">Carga asignada: <b>${load}</b> / ${max} h</span>${progress(load, max)}</div>` : ""}</div>
+          ${t.role === "profesor" ? `<div><span class="muted">Carga: <b>${load}</b> / ${max} h · ${tAsgs.length} asig. · ${tSecs} secc.</span>${progress(load, max)}</div><div style="flex:0 0 auto"><button class="btn sm ghost" type="button" data-act="viewTeacherAsg" data-email="${esc(lower(t.email))}">Ver carga</button></div>` : ""}</div>
         ${editable ? `<div class="row" style="align-items:end">
           ${t.role === "profesor" ? `<label class="lbl" style="max-width:150px">Horas máx.<input name="maxHours" type="number" min="1" max="60" value="${max}"></label>
           <div style="flex:3"><span class="muted">Días disponibles: </span>${DAYS.map((d, i) => `<label class="chk"><input type="checkbox" name="day" value="${i}" ${avail.includes(i) ? "checked" : ""}> ${d}</label>`).join("")}</div>` : ""}
@@ -873,20 +993,66 @@ function dirAsignaciones() {
   if (!secs.length || !crs.length) return `<h2>Asignaciones</h2><div class="alert" style="margin-top:12px">Primero crea las secciones y cursos en la pestaña <b>Colegio</b>.</div>`;
   if (!profs.length) return `<h2>Asignaciones</h2><div class="alert" style="margin-top:12px">Primero registra docentes en la pestaña <b>Docentes</b>.</div>`;
   const sec = secs.some((s) => s.id === S.asgSection) ? S.asgSection : secs[0].id;
+  const tchr = profs.some((p) => lower(p.email) === S.asgTeacher) ? S.asgTeacher : lower(profs[0].email);
   const total = secs.length * crs.length;
   const inactive = S.assignments.filter((a) => !S.staff.some((t) => lower(t.email) === lower(a.teacherEmail) && t.active !== false));
+  const published = allPublishedEntries();
+
+  let body = "";
+  if (S.asgView === "teacher") {
+    const tObj = profs.find((p) => lower(p.email) === tchr);
+    const tAsgs = S.assignments.filter((a) => lower(a.teacherEmail) === tchr)
+      .sort((a, b) => sectionSort({ id: a.sectionId }, { id: b.sectionId }) || String(a.courseName).localeCompare(String(b.courseName), "es"));
+    const load = teacherLoad(tchr);
+    const max = teacherMax(tObj);
+    const tSched = published.filter((e) => lower(e.teacherEmail) === tchr);
+
+    body = `
+      <div class="card" style="margin-bottom:14px">
+        <div class="row" style="align-items:center">
+          <label class="lbl" style="max-width:340px">Profesor<select data-change="asgTeacher">${opts(profs.map((p) => [lower(p.email), `${p.name} (${teacherLoad(p.email)}/${teacherMax(p)} h)`]), tchr)}</select></label>
+          <div class="kpi"><span class="muted">Carga académica</span><b>${load} / ${max} h</b></div>
+          <div class="kpi"><span class="muted">Secciones asignadas</span><b>${new Set(tAsgs.map((a) => a.sectionId)).size}</b></div>
+          <div class="kpi"><span class="muted">Bloques en horario</span><b>${tSched.length}</b></div>
+        </div>
+        ${progress(load, max)}
+        <div style="margin-top:12px">
+          ${tbl(["Sección", "Asignatura", "Horas/sem", "Días en horario", ""], tAsgs.map((a) => {
+            const days = [...new Set(tSched.filter((e) => e.sectionId === a.sectionId && e.courseId === a.courseId).map((e) => e.day))];
+            return `<tr><td><span class="chip ok">${esc(a.sectionId)}</span></td><td><b>${esc(a.courseName)}</b></td><td>${asgHours(a)} h</td><td class="muted">${days.length ? esc(days.join(", ")) : "Sin programar"}</td>
+              <td style="text-align:right"><button class="btn sm bad" data-act="unassignTeacher" data-section="${esc(a.sectionId)}" data-course="${esc(a.courseId)}">Retirar</button></td></tr>`;
+          }).join(""))}
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:14px"><h3>Asignar nueva sección y asignatura a ${esc(tObj?.name || "")}</h3>
+        <form data-form="addTeacherAsg" class="row" style="align-items:end;margin-top:8px">
+          <input type="hidden" name="teacherEmail" value="${esc(tchr)}">
+          <label class="lbl">Sección<select name="sectionId">${opts(secs.map((s) => [s.id, `Sección ${s.id} (${s.room || "sin aula"})`]), sec)}</select></label>
+          <label class="lbl">Asignatura<select name="courseId">${opts(crs.map((c) => [c.id, `${c.name} (${c.hoursPerWeek} h)`]), "")}</select></label>
+          <button class="btn" type="submit">Asignar</button>
+        </form>
+      </div>`;
+  } else {
+    body = `
+      <div class="card" style="margin-bottom:14px">
+        <label class="lbl" style="max-width:300px">Sección<select data-change="asgSection">${opts(secs.map((s) => [s.id, `Sección ${s.id} (${s.room || "sin aula"})`]), sec)}</select></label>
+        ${tbl(["Curso", "Horas", "Docente asignado", ""], crs.map((c) => {
+          const a = asgFor(sec, c.id);
+          const cur = lower(a?.teacherEmail);
+          return `<tr><td><b>${esc(c.name)}</b></td><td>${c.hoursPerWeek} h</td><td><select data-change="assignTeacher" data-section="${esc(sec)}" data-course="${esc(c.id)}"><option value="">— Sin asignar —</option>${profs.map((p) => `<option value="${esc(lower(p.email))}" ${lower(p.email) === cur ? "selected" : ""}>${esc(p.name)} (${teacherLoad(p.email)}/${teacherMax(p)} h)</option>`).join("")}${cur && !profs.some((p) => lower(p.email) === cur) ? `<option value="${esc(cur)}" selected>${esc(a.teacherName)} (inactivo)</option>` : ""}</select></td>
+            <td style="text-align:right">${cur ? `<button class="btn sm bad" data-act="unassignTeacher" data-section="${esc(sec)}" data-course="${esc(c.id)}">Retirar</button>` : ""}</td></tr>`;
+        }).join(""))}
+      </div>`;
+  }
+
   return `
-    <h2>Asignación de docentes por curso y sección</h2>
-    <p class="muted" style="margin:6px 0 12px">Cobertura: <b>${S.assignments.length}</b> de ${total} (${Math.round((S.assignments.length / total) * 100)}%). Cada asignación es independiente: un mismo curso puede tener un docente distinto en cada sección.</p>
-    ${inactive.length ? `<div class="alert"><b>${inactive.length} asignación(es) apuntan a un docente inactivo o inexistente.</b> Reasígnalas antes de generar el horario.</div>` : ""}
-    <div class="card" style="margin-bottom:14px">
-      <label class="lbl" style="max-width:300px">Sección<select data-change="asgSection">${opts(secs.map((s) => [s.id, `Sección ${s.id} (${s.room || "sin aula"})`]), sec)}</select></label>
-      ${tbl(["Curso", "Horas", "Docente asignado"], crs.map((c) => {
-        const a = asgFor(sec, c.id);
-        const cur = lower(a?.teacherEmail);
-        return `<tr><td><b>${esc(c.name)}</b></td><td>${c.hoursPerWeek} h</td><td><select data-change="assignTeacher" data-section="${esc(sec)}" data-course="${esc(c.id)}"><option value="">— Sin asignar —</option>${profs.map((p) => `<option value="${esc(lower(p.email))}" ${lower(p.email) === cur ? "selected" : ""}>${esc(p.name)} (${teacherLoad(p.email)}/${teacherMax(p)} h)</option>`).join("")}${cur && !profs.some((p) => lower(p.email) === cur) ? `<option value="${esc(cur)}" selected>${esc(a.teacherName)} (inactivo)</option>` : ""}</select></td></tr>`;
-      }).join(""))}
+    <div class="row" style="align-items:center;margin-bottom:8px">
+      <h2>Asignación de docentes por curso y sección</h2>
+      <select data-change="asgView" style="max-width:220px">${opts([["section", "Vista por sección"], ["teacher", "Vista por profesor"]], S.asgView)}</select>
     </div>
+    <p class="muted" style="margin:6px 0 12px">Cobertura: <b>${S.assignments.length}</b> de ${total} (${Math.round((S.assignments.length / total) * 100)}%). Cada asignación es independiente y evita duplicados por sección y asignatura.</p>
+    ${inactive.length ? `<div class="alert"><b>${inactive.length} asignación(es) apuntan a un docente inactivo o inexistente.</b> Reasígnalas antes de generar el horario.</div>` : ""}
+    ${body}
     <div class="card"><h3>Asignación masiva por grado</h3>
       <p class="muted" style="margin:4px 0 8px">Asigna un docente a un curso en todas las secciones de un grado (o de todo el colegio). Se respeta su máximo de horas.</p>
       <form data-form="bulkAssign" class="row" style="align-items:end">
@@ -950,24 +1116,47 @@ function dirHorarios() {
       <div class="row" style="margin-top:10px;max-width:460px"><button class="btn ok" data-act="publishSched" ${d.conflicts.length ? "disabled" : ""}>Publicar horarios</button><button class="btn ghost" data-act="discardDraft">Descartar borrador</button></div>
     </div>` : "";
 
+  const secObj = secs.find((s) => s.id === sec);
+  const secAsgs = S.assignments.filter((a) => a.sectionId === sec).sort((a, b) => String(a.courseName).localeCompare(String(b.courseName), "es"));
+  const manualCard = !d && secObj ? `
+    <div class="card" style="margin-bottom:14px">
+      <div class="row" style="align-items:center;margin-bottom:8px">
+        <h3>Configurar bloque manual — Sección ${esc(sec)}</h3>
+        ${published.some((s) => s.id === sec && s.entries?.length) ? `<button class="btn sm bad" style="max-width:210px" data-act="clearSectionSched" data-section="${esc(sec)}">Limpiar horario de ${esc(sec)}</button>` : ""}
+      </div>
+      <p class="muted" style="margin-bottom:10px">Cada sección tiene su horario independiente. Se validan intervalos horarios (sin cruces de profesor ni de sección), asignaciones activas y disponibilidad.</p>
+      ${secAsgs.length ? `<form data-form="addSchedEntry" class="row" style="align-items:end">
+        <input type="hidden" name="sectionId" value="${esc(sec)}">
+        <label class="lbl">Día<select name="dayIdx">${opts(DAYS.map((dy, i) => [i, dy]), 0)}</select></label>
+        <label class="lbl">Inicio<input name="start" type="time" value="08:00" required></label>
+        <label class="lbl">Fin<input name="end" type="time" value="09:30" required></label>
+        <label class="lbl" style="flex:2">Asignatura (con docente asignado)<select name="courseId" required>${opts(secAsgs.map((a) => [a.courseId, `${a.courseName} — ${a.teacherName || a.teacherEmail}`]), "")}</select></label>
+        <label class="lbl">Aula<input name="room" value="${esc(secObj.room || "")}" maxlength="40" placeholder="Aula"></label>
+        <button class="btn" type="submit">+ Agregar clase</button>
+      </form>` : `<div class="alert">La sección ${esc(sec)} aún no tiene asignaturas con docente asignado. Ve a <b>Asignaciones</b> primero.</div>`}
+    </div>` : "";
+
   return `
-    <h2>Generador de horarios por sección</h2>
+    <h2>Horarios independientes por sección</h2>
     <div class="card" style="margin:12px 0"><div class="row" style="align-items:center">
-      <div><b>Turno Tarde (${slots[0].start} – ${lastBlock.end})</b>
+      <div><b>Generación automática (${slots[0].start} – ${lastBlock.end})</b>
         <p class="muted">${slots.filter((x) => !x.isBreak).length} bloques de ${CONFIG.scheduleDefaults.hourDurationMin} min · Recreo de ${CONFIG.scheduleDefaults.breakDurationMin} min tras el bloque ${CONFIG.scheduleDefaults.breakAfterBlock}. Usa las asignaciones, la disponibilidad y las horas máximas de cada docente.</p>
         ${meta ? `<p class="muted">Publicado ${new Date(meta.publishedAt).toLocaleString("es-PE", { timeZone: CONFIG.timezone })}${outdated ? ` · <b style="color:var(--warn)">desactualizado: cambiaron asignaciones o cursos</b>` : ""}</p>` : `<p class="muted">Aún no hay horario publicado.</p>`}</div>
       <button class="btn" data-act="genSched" ${S.busy ? "disabled" : ""}>⚡ Generar borrador</button></div></div>
     ${panel}
-    ${src.length ? `
-      <div class="row" style="align-items:center;margin:12px 0">
-        <h3>Vista ${d ? "del borrador" : "publicada"}:</h3>
-        <select data-change="schedView" style="max-width:170px">${opts([["section", "Por sección"], ["teacher", "Por docente"]], S.schedView)}</select>
-        ${S.schedView === "teacher"
-          ? `<select data-change="schedTeacher" style="max-width:300px">${opts(profs.map((p) => [lower(p.email), p.name]), tchr)}</select>`
-          : `<select data-change="schedSection" style="max-width:220px">${opts(secs.map((s) => [s.id, `Sección ${s.id} (${s.room || "—"})`]), sec)}</select>`}
-      </div>
-      ${S.schedView === "teacher" ? scheduleGrid(src.filter((e) => lower(e.teacherEmail) === tchr), "teacher") : scheduleGrid(src.filter((e) => e.sectionId === sec), "section")}
-    ` : `<div class="empty">Pulsa "Generar borrador" para construir los horarios de las ${secs.length} secciones.</div>`}`;
+    <div class="row" style="align-items:center;margin:12px 0">
+      <h3>Vista ${d ? "del borrador" : "publicada"}:</h3>
+      <select data-change="schedView" style="max-width:170px">${opts([["section", "Por sección"], ["teacher", "Por docente"]], S.schedView)}</select>
+      ${S.schedView === "teacher"
+        ? `<select data-change="schedTeacher" style="max-width:300px">${opts(profs.map((p) => [lower(p.email), p.name]), tchr)}</select>`
+        : `<select data-change="schedSection" style="max-width:220px">${opts(secs.map((s) => [s.id, `Sección ${s.id} (${s.room || "—"})`]), sec)}</select>`}
+    </div>
+    ${S.schedView === "section" ? manualCard : ""}
+    ${src.length
+      ? (S.schedView === "teacher"
+        ? scheduleGrid(src.filter((e) => lower(e.teacherEmail) === tchr), "teacher")
+        : scheduleGrid(src.filter((e) => e.sectionId === sec), "section", { editable: !d }))
+      : `<div class="empty">Aún no hay clases programadas. Usa "Agregar clase" arriba o pulsa "Generar borrador".</div>`}`;
 }
 
 function dirAjustes() {
@@ -1211,8 +1400,80 @@ const A = {
   },
   delMod: async (d) => { if (confirm("¿Eliminar este módulo?")) try { await data.remove("modules", d.id); toast("Módulo eliminado", "ok"); } catch (e) { toast(fmtErr(e), "bad"); } },
   delTask: async (d) => { if (confirm("¿Eliminar esta tarea?")) try { await data.remove("tasks", d.id); toast("Tarea eliminada", "ok"); } catch (e) { toast(fmtErr(e), "bad"); } },
-  delGrade: async (d) => { if (confirm("¿Borrar esta nota?")) try { await data.remove("grades", d.id); toast("Nota eliminada", "ok"); } catch (e) { toast(fmtErr(e), "bad"); } },
+  delGrade: async (d) => {
+    const g = S.grades.find((x) => x.id === d.id);
+    if (!g) return;
+    if (S.role === "profesor") {
+      const chk = validateGradeWrite({
+        actorRole: S.role, actorEmail: myEmail(), sectionId: g.sectionId, courseId: g.courseId,
+        score: g.score, period: g.period, assignments: S.assignments, staff: S.staff,
+      });
+      if (!chk.ok) return toast(chk.error, "bad");
+    }
+    if (!confirm("¿Borrar esta nota?")) return;
+    try {
+      await data.remove("grades", d.id);
+      await logAudit("DELETE_GRADE", `${g.studentName} · ${g.courseName} · ${g.evalName}`);
+      toast("Nota eliminada", "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
+  editGrade: (d) => {
+    const g = S.grades.find((x) => x.id === d.id);
+    if (!g) return toast("No se encontró la calificación.", "bad");
+    if (S.role === "profesor") {
+      const chk = validateGradeWrite({
+        actorRole: S.role, actorEmail: myEmail(), sectionId: g.sectionId, courseId: g.courseId,
+        score: g.score, period: g.period, assignments: S.assignments, staff: S.staff,
+      });
+      if (!chk.ok) return toast(chk.error, "bad");
+    }
+    $modal.innerHTML = modalSheet("editGrade", d.id, `<h3>Editar nota — ${esc(g.studentName)}</h3>
+      <p class="muted">${esc(g.courseName)} (${esc(g.sectionId)}) · ${esc(g.period)} · ${esc(g.evalName)}</p>
+      <label class="lbl">Nota (0–20)<input name="score" type="number" min="0" max="20" step="0.5" required value="${esc(g.score)}"></label>
+      <label class="lbl">Comentario docente<textarea name="comment" rows="2" maxlength="500">${esc(g.comment || "")}</textarea></label>
+      ${modalButtons("Actualizar Nota")}`);
+  },
   delAnn: async (d) => { if (confirm("¿Eliminar este comunicado?")) try { await data.remove("announcements", d.id); await logAudit("DELETE_ANNOUNCEMENT", d.id); } catch (e) { toast(fmtErr(e), "bad"); } },
+
+  viewTeacherAsg: (d) => { S.tab = "asignaciones"; S.asgView = "teacher"; S.asgTeacher = lower(d.email); scheduleRender(); },
+  unassignTeacher: async (d) => {
+    await removeOrChangeAssignment(d.section, d.course, "");
+  },
+  editSchedEntry: (d) => {
+    const sched = sectionSchedule(d.section);
+    const entry = sched?.entries?.find((x) => x.id === d.id);
+    if (!entry) return toast("No se encontró el bloque de horario.", "bad");
+    const secAsgs = S.assignments.filter((a) => a.sectionId === d.section).sort((a, b) => String(a.courseName).localeCompare(String(b.courseName), "es"));
+    $modal.innerHTML = modalSheet("editSchedEntry", d.id, `<h3>Editar clase — Sección ${esc(d.section)}</h3>
+      <input type="hidden" name="sectionId" value="${esc(d.section)}">
+      <label class="lbl">Día<select name="dayIdx">${opts(DAYS.map((dy, i) => [i, dy]), entry.dayIdx)}</select></label>
+      <div class="row">
+        <label class="lbl">Hora de inicio<input name="start" type="time" value="${esc(entry.start)}" required></label>
+        <label class="lbl">Hora de finalización<input name="end" type="time" value="${esc(entry.end)}" required></label>
+      </div>
+      <label class="lbl">Asignatura<select name="courseId" required>${opts(secAsgs.map((a) => [a.courseId, `${a.courseName} — ${a.teacherName || a.teacherEmail}`]), entry.courseId)}</select></label>
+      <label class="lbl">Aula<input name="room" value="${esc(entry.room || "")}" maxlength="40"></label>
+      ${modalButtons("Guardar cambios")}`);
+  },
+  delSchedEntry: async (d) => {
+    const sched = sectionSchedule(d.section);
+    if (!sched?.entries) return;
+    if (!confirm("¿Eliminar este bloque del horario?")) return;
+    const next = sched.entries.filter((x) => x.id !== d.id);
+    try {
+      await data.set("schedules", d.section, { sectionId: d.section, entries: next, generatedAt: Date.now() });
+      await logAudit("DELETE_SCHEDULE_ENTRY", `${d.section} (${d.id})`);
+      toast("Bloque eliminado del horario", "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
+  clearSectionSched: async (d) => {
+    if (!confirm(`¿Limpiar todo el horario de la sección ${d.section}?`)) return;
+    try {
+      await data.set("schedules", d.section, { sectionId: d.section, entries: [], generatedAt: Date.now() });
+      await logAudit("CLEAR_SECTION_SCHEDULE", d.section);
+      toast(`Horario de ${d.section} limpiado`, "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
 
   exportCsv: () => {
     const rows = [["Alumno", "Correo", "Seccion", "Curso", "Periodo", "Evaluacion", "Nota", "Comentario"]];
@@ -1309,9 +1570,12 @@ document.addEventListener("click", (e) => {
 
 const C = {
   periodFilter: (el) => { S.periodFilter = el.value; scheduleRender(); },
+  profPeriod: (el) => { S.profPeriod = el.value; scheduleRender(); },
   profAsg: (el) => { S.profAsg = el.value; ensureProfSelection(); scheduleRender(); },
   selAttSection: (el) => { S.selectedSection = el.value; rescope(); scheduleRender(); },
+  asgView: (el) => { S.asgView = el.value; scheduleRender(); },
   asgSection: (el) => { S.asgSection = el.value; scheduleRender(); },
+  asgTeacher: (el) => { S.asgTeacher = el.value; scheduleRender(); },
   studFilter: (el) => { S.studFilter = el.value; scheduleRender(); },
   schedSection: (el) => { S.schedSection = el.value; scheduleRender(); },
   schedTeacher: (el) => { S.schedTeacher = el.value; scheduleRender(); },
@@ -1330,26 +1594,104 @@ const C = {
     } catch (e) { toast(fmtErr(e), "bad"); }
   },
   assignTeacher: async (el) => {
-    const { section, course } = el.dataset;
-    const id = asgId(section, course);
-    const email = lower(el.value);
-    const c = courseById(course);
-    try {
-      if (!email) {
-        await data.remove("assignments", id);
-        await logAudit("UNASSIGN", id);
-        return toast("Asignación retirada", "ok");
-      }
-      const t = S.staff.find((x) => lower(x.email) === email);
-      const prev = asgFor(section, course);
-      const projected = teacherLoad(email) - (prev && lower(prev.teacherEmail) === email ? asgHours(prev) : 0) + Number(c?.hoursPerWeek || 0);
-      if (projected > teacherMax(t) && !confirm(`${t.name} quedaría con ${projected} h y su máximo es ${teacherMax(t)} h. ¿Asignar de todos modos? (el horario no podrá completarse)`)) { scheduleRender(); return; }
-      await data.set("assignments", id, { sectionId: section, courseId: course, courseName: c.name, teacherEmail: email, teacherName: t.name });
-      await logAudit("ASSIGN", `${id} -> ${email}`);
-      toast("Docente asignado", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); scheduleRender(); }
+    await removeOrChangeAssignment(el.dataset.section, el.dataset.course, lower(el.value));
   },
 };
+
+async function removeOrChangeAssignment(section, course, email) {
+  const id = asgId(section, course);
+  const c = courseById(course);
+  const sched = sectionSchedule(section);
+  const schedMatches = (sched?.entries || []).filter((e) => e.courseId === course);
+
+  try {
+    if (!email) {
+      if (schedMatches.length && !confirm(`Esta asignatura tiene ${schedMatches.length} bloque(s) en el horario de ${section}. Al retirar la asignación se eliminarán esos bloques. ¿Continuar?`)) {
+        scheduleRender();
+        return;
+      }
+      await data.remove("assignments", id);
+      if (schedMatches.length) {
+        await data.set("schedules", section, { sectionId: section, entries: sched.entries.filter((e) => e.courseId !== course), generatedAt: Date.now() });
+      }
+      await logAudit("UNASSIGN", id);
+      return toast("Asignación retirada", "ok");
+    }
+
+    const chk = validateAssignment({
+      sectionId: section, courseId: course, teacherEmail: email,
+      sections: S.sections, courses: S.courses, staff: S.staff, assignments: S.assignments, allowReplace: true,
+    });
+    if (!chk.ok) { toast(chk.error, "bad"); scheduleRender(); return; }
+
+    const t = chk.teacher;
+    const prev = asgFor(section, course);
+    const projected = teacherLoad(email) - (prev && lower(prev.teacherEmail) === email ? asgHours(prev) : 0) + Number(c?.hoursPerWeek || 0);
+    if (projected > teacherMax(t) && !confirm(`${t.name} quedaría con ${projected} h y su máximo es ${teacherMax(t)} h. ¿Asignar de todos modos?`)) {
+      scheduleRender();
+      return;
+    }
+
+    await data.set("assignments", id, { sectionId: section, courseId: course, courseName: c.name, teacherEmail: email, teacherName: t.name });
+    if (schedMatches.length) {
+      const updated = sched.entries.map((e) => (e.courseId === course ? { ...e, teacherEmail: email, teacherName: t.name } : e));
+      await data.set("schedules", section, { sectionId: section, entries: updated, generatedAt: Date.now() });
+    }
+    await logAudit("ASSIGN", `${id} -> ${email}`);
+    toast("Docente asignado", "ok");
+  } catch (e) { toast(fmtErr(e), "bad"); scheduleRender(); }
+}
+
+async function saveManualSchedEntry(fd, editId) {
+  const sectionId = String(fd.get("sectionId") || "").trim();
+  const dayIdx = Number(fd.get("dayIdx"));
+  const start = String(fd.get("start") || "").trim();
+  const end = String(fd.get("end") || "").trim();
+  const courseId = String(fd.get("courseId") || "").trim();
+  const roomInput = String(fd.get("room") || "").trim();
+
+  const asg = asgFor(sectionId, courseId);
+  const sec = S.sections.find((s) => s.id === sectionId);
+  const course = courseById(courseId);
+  if (!asg) throw new Error(`No existe asignación académica para ${course?.name || courseId} en ${sectionId}.`);
+
+  const entryId = editId || `${sectionId}-${dayIdx}-${start.replace(":", "")}-${courseId}`;
+  const candidate = {
+    id: entryId,
+    sectionId,
+    dayIdx,
+    day: DAYS[dayIdx] || "",
+    block: null,
+    start,
+    end,
+    courseId,
+    courseName: course?.name || asg.courseName,
+    teacherEmail: lower(asg.teacherEmail),
+    teacherName: asg.teacherName || "",
+    room: roomInput || sec?.room || "",
+  };
+
+  const chk = validateScheduleEntry(candidate, {
+    sections: S.sections,
+    courses: S.courses,
+    staff: S.staff,
+    assignments: S.assignments,
+    existingEntries: allPublishedEntries(),
+    ignoreEntryId: editId,
+    checkAvailability: true,
+  });
+  if (!chk.ok) throw new Error(chk.error);
+
+  const curSched = sectionSchedule(sectionId);
+  const curEntries = curSched?.entries || [];
+  const nextEntries = editId
+    ? curEntries.map((x) => (x.id === editId ? candidate : x))
+    : [...curEntries, candidate];
+
+  await data.set("schedules", sectionId, { sectionId, entries: nextEntries, generatedAt: Date.now() });
+  await logAudit(editId ? "EDIT_SCHEDULE_ENTRY" : "ADD_SCHEDULE_ENTRY", `${sectionId} ${DAYS[dayIdx]} ${start}-${end} (${candidate.courseName})`);
+  toast(editId ? "Bloque de horario actualizado" : `Clase agregada al horario de ${sectionId}`, "ok");
+}
 
 document.addEventListener("change", (e) => {
   const el = e.target.closest("[data-change]");
@@ -1441,6 +1783,31 @@ const F = {
     await logAudit("EDIT_STAFF", t.email);
     toast("Cambios guardados. Regenera el horario para aplicarlos.", "ok");
   },
+  addTeacherAsg: async (fd, form) => {
+    const sectionId = String(fd.get("sectionId"));
+    const courseId = String(fd.get("courseId"));
+    const teacherEmail = lower(fd.get("teacherEmail"));
+    const chk = validateAssignment({
+      sectionId, courseId, teacherEmail,
+      sections: S.sections, courses: S.courses, staff: S.staff, assignments: S.assignments, allowReplace: false,
+    });
+    if (!chk.ok) throw new Error(chk.error);
+    const projected = teacherLoad(teacherEmail) + Number(chk.course.hoursPerWeek || 0);
+    if (projected > teacherMax(chk.teacher) && !confirm(`${chk.teacher.name} quedaría con ${projected} h y su máximo es ${teacherMax(chk.teacher)} h. ¿Asignar de todos modos?`)) return;
+    await data.set("assignments", asgId(sectionId, courseId), {
+      sectionId, courseId, courseName: chk.course.name, teacherEmail, teacherName: chk.teacher.name,
+    });
+    await logAudit("ASSIGN", `${asgId(sectionId, courseId)} -> ${teacherEmail}`);
+    resetForm(form);
+    toast(`${chk.course.name} asignado en ${sectionId}`, "ok");
+  },
+  addSchedEntry: async (fd) => {
+    await saveManualSchedEntry(fd, null);
+  },
+  editSchedEntry: async (fd, form) => {
+    await saveManualSchedEntry(fd, form.dataset.id);
+    closeModal();
+  },
   bulkAssign: async (fd) => {
     const courseId = fd.get("courseId");
     const email = lower(fd.get("teacherEmail"));
@@ -1509,18 +1876,40 @@ const F = {
     for (const [k, v] of fd.entries()) {
       if (!k.startsWith("s:") || String(v).trim() === "") continue;
       const email = k.slice(2);
-      const score = Number(v);
-      if (Number.isNaN(score) || score < 0 || score > 20) throw new Error("Todas las notas deben estar entre 0 y 20.");
+      const chk = validateGradeWrite({
+        actorRole: S.role, actorEmail: myEmail(), sectionId: a.sectionId, courseId: a.courseId,
+        studentEmail: email, score: v, period, assignments: S.assignments, staff: S.staff, students: S.students,
+      });
+      if (!chk.ok) throw new Error(chk.error);
       const st = S.students.find((x) => lower(x.email) === email);
-      if (!st) continue;
-      jobs.push({ id: `${period}_${a.courseId}_${evalSlug}_${email}`, st, score, comment: String(fd.get(`c:${email}`) || "").trim() });
+      jobs.push({ id: `${period}_${a.courseId}_${evalSlug}_${email}`, st, score: chk.score, comment: String(fd.get(`c:${email}`) || "").trim() });
     }
     if (!jobs.length) throw new Error("Ingresa al menos una nota.");
     await Promise.all(jobs.map((j) => data.set("grades", j.id, {
       studentEmail: lower(j.st.email), studentName: j.st.name, sectionId: a.sectionId, courseId: a.courseId, courseName: a.courseName,
-      period, evalName, category: fd.get("category"), score: j.score, comment: j.comment, teacherEmail: myEmail(), teacherName: S.user.name, createdAt: data.stamp(),
+      period, evalName, category: fd.get("category"), score: j.score, comment: j.comment, teacherEmail: myEmail(), teacherName: S.user.name,
+      createdAt: data.stamp(), updatedAt: data.stamp(), updatedBy: myEmail(),
     })));
+    await logAudit("REGISTER_GRADES", `${a.courseName} (${a.sectionId}) · ${evalName}: ${jobs.length} nota(s)`);
     resetForm(form); toast(`${jobs.length} nota(s) guardada(s)`, "ok");
+  },
+  editGrade: async (fd, form) => {
+    const g = S.grades.find((x) => x.id === form.dataset.id);
+    if (!g) throw new Error("No se encontró la calificación.");
+    const chk = validateGradeWrite({
+      actorRole: S.role, actorEmail: myEmail(), sectionId: g.sectionId, courseId: g.courseId,
+      score: fd.get("score"), period: g.period, assignments: S.assignments, staff: S.staff,
+    });
+    if (!chk.ok) throw new Error(chk.error);
+    await data.set("grades", g.id, {
+      score: chk.score,
+      comment: String(fd.get("comment") || "").trim(),
+      updatedAt: data.stamp(),
+      updatedBy: myEmail(),
+    });
+    await logAudit("EDIT_GRADE", `${g.studentName} · ${g.courseName} (${g.sectionId}) · ${g.evalName}: ${g.score} -> ${chk.score}`);
+    closeModal();
+    toast("Calificación actualizada", "ok");
   },
   saveAtt: async (fd, form) => {
     const sec = fd.get("sectionId");
