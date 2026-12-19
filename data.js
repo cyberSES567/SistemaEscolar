@@ -12,17 +12,57 @@ export const isDevMode = () => {
 
 export const isCloud = Boolean(CONFIG.firebase && CONFIG.firebase.apiKey) && !isDevMode();
 
-const ALLOWED_MIME = ["application/pdf", "image/jpeg", "image/png", "image/webp"];
-const MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
+const ALLOWED_MIME = [
+  "application/pdf",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+];
+const ALLOWED_EXT = /\.(pdf|jpe?g|png|webp|docx?)$/i;
+const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export function validateFile(file) {
   if (!file) throw new Error("No se seleccionó ningún archivo.");
-  if (!ALLOWED_MIME.includes(file.type)) {
-    throw new Error("Formato no permitido. Solo PDF, JPG, PNG o WEBP.");
+  const extOk = ALLOWED_EXT.test(file.name || "");
+  const mimeOk = ALLOWED_MIME.includes(file.type) || (!file.type && extOk);
+  if (!mimeOk || !extOk) {
+    throw new Error("Formato no permitido. Solo JPG, JPEG, PNG, WEBP, PDF, DOC o DOCX.");
   }
   if (file.size > MAX_FILE_BYTES) {
-    throw new Error("El archivo supera el límite de 5 MB.");
+    throw new Error("El archivo supera el límite de 10 MB.");
   }
+}
+
+export async function validateFileContent(file) {
+  validateFile(file);
+  if (typeof file.slice !== "function") return;
+  const buf = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+  const hex = [...buf].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const ext = String(file.name || "").split(".").pop().toLowerCase();
+  if ((ext === "jpg" || ext === "jpeg") && !hex.startsWith("ffd8ff")) {
+    throw new Error("El contenido del archivo no corresponde a una imagen JPEG válida.");
+  }
+  if (ext === "png" && !hex.startsWith("89504e47")) {
+    throw new Error("El contenido del archivo no corresponde a una imagen PNG válida.");
+  }
+  if (ext === "webp" && !hex.startsWith("52494646")) {
+    throw new Error("El contenido del archivo no corresponde a una imagen WEBP válida.");
+  }
+  if (ext === "pdf" && !hex.startsWith("25504446")) {
+    throw new Error("El contenido del archivo no corresponde a un documento PDF válido.");
+  }
+  if (ext === "doc" && !hex.startsWith("d0cf11e0")) {
+    throw new Error("El contenido del archivo no corresponde a un documento Word (.doc) válido.");
+  }
+  if (ext === "docx" && !hex.startsWith("504b0304")) {
+    throw new Error("El contenido del archivo no corresponde a un documento Word (.docx) válido.");
+  }
+}
+
+function cloudinaryResourceType(file) {
+  return String(file?.type || "").startsWith("image/") ? "image" : "raw";
 }
 
 // ==========================================
@@ -73,10 +113,20 @@ export function buildSeedData() {
   });
 
   const settings = [
-    { id: "school", tramitesEnabled: false, strictMode: false, academicYear: CONFIG.academicYear, activePeriod: "B1", schoolName: CONFIG.schoolName },
+    {
+      id: "school",
+      tramitesEnabled: false,
+      strictMode: false,
+      academicYear: CONFIG.academicYear,
+      activePeriod: "B1",
+      schoolName: CONFIG.schoolName,
+      gradingModel: "weighted",
+      emptyCategoryPolicy: "exclude",
+      defaultWeights: { examenes: 40, practicas: 30, tareas: 20, participacion: 10 },
+    },
   ];
 
-  return { sections, staff, students, courses, assignments, modules: [], tasks: [], submissions: [], grades: [], attendance: [], conduct: [], announcements: [], schedules: [], tramites: [], auditLogs: [], settings };
+  return { sections, staff, students, courses, assignments, evaluations: [], gradingConfigs: [], modules: [], tasks: [], submissions: [], grades: [], attendance: [], conduct: [], announcements: [], schedules: [], tramites: [], auditLogs: [], settings };
 }
 
 // ==========================================
@@ -186,13 +236,32 @@ const devImpl = {
   newId() { return "id-" + Math.random().toString(36).substring(2, 9); },
   stamp() { return Date.now(); },
   async uploadFile(file) {
-    validateFile(file);
+    await validateFileContent(file);
     return new Promise((resolve) => {
       const reader = new FileReader();
       reader.onloadend = () => resolve(reader.result);
       reader.readAsDataURL(file);
     });
   },
+  async uploadAcademicFile(file, opts = {}) {
+    const url = await this.uploadFile(file);
+    const kind = opts.kind || "materiales";
+    const taskId = opts.taskId || "general";
+    const folder = `${CONFIG.cloudinary?.folder || "tareas"}/${kind}/${taskId}`;
+    const ext = String(file.name || "").split(".").pop().toLowerCase();
+    return {
+      name: file.name,
+      url,
+      publicId: `${folder}/${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`,
+      resourceType: cloudinaryResourceType(file),
+      format: ext,
+      bytes: file.size,
+      mime: file.type || "application/octet-stream",
+      folder,
+      storage: "dev",
+    };
+  },
+  async deleteAcademicFile() { return { ok: true }; },
 };
 
 // ==========================================
@@ -316,12 +385,101 @@ if (isCloud) {
     newId() { return fs.doc(fs.collection(db, "_")).id; },
     stamp() { return fs.serverTimestamp(); },
     async uploadFile(file, pathPrefix = "uploads") {
-      validateFile(file);
+      await validateFileContent(file);
       const uid = auth.currentUser?.uid || "anon";
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
       const ref = stM.ref(storage, `${pathPrefix}/${uid}/${Date.now()}_${safeName}`);
-      await stM.uploadBytes(ref, file, { contentType: file.type });
+      await stM.uploadBytes(ref, file, { contentType: file.type || "application/octet-stream" });
       return await stM.getDownloadURL(ref);
+    },
+    async uploadAcademicFile(file, opts = {}) {
+      await validateFileContent(file);
+      const cld = CONFIG.cloudinary || {};
+      const cloudName = cld.cloudName || "awzutojp";
+      const rootFolder = cld.folder || "tareas";
+      const kind = String(opts.kind || "materiales").replace(/[^a-z0-9_-]/gi, "");
+      const taskId = String(opts.taskId || "general").replace(/[^a-z0-9_-]/gi, "");
+      const resourceType = cloudinaryResourceType(file);
+      const ext = String(file.name || "").split(".").pop().toLowerCase();
+
+      // 1. Carga firmada en Cloudinary mediante Cloud Function (API Secret solo en servidor)
+      try {
+        const fnM = await import(base + "firebase-functions.js");
+        const functions = fnM.getFunctions(app);
+        const signFn = fnM.httpsCallable(functions, cld.signFunctionName || "getCloudinarySignature");
+        const { data: sig } = await signFn({ kind, taskId });
+        const form = new FormData();
+        form.append("file", file);
+        form.append("api_key", sig.apiKey);
+        form.append("timestamp", String(sig.timestamp));
+        form.append("signature", sig.signature);
+        form.append("folder", sig.folder);
+        const res = await fetch(`https://api.cloudinary.com/v1_1/${sig.cloudName || cloudName}/${resourceType}/upload`, {
+          method: "POST",
+          body: form,
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error?.message || "Error al subir a Cloudinary.");
+        return {
+          name: file.name,
+          url: json.secure_url,
+          publicId: json.public_id,
+          resourceType: json.resource_type || resourceType,
+          format: json.format || ext,
+          bytes: json.bytes || file.size,
+          mime: file.type || "application/octet-stream",
+          folder: sig.folder,
+          storage: "cloudinary",
+        };
+      } catch (signErr) {
+        // 2. Si hay uploadPreset sin firma configurado, usarlo directamente en Cloudinary
+        if (cld.uploadPreset) {
+          const folder = `${rootFolder}/${kind}/${taskId}`;
+          const form = new FormData();
+          form.append("file", file);
+          form.append("upload_preset", cld.uploadPreset);
+          form.append("folder", folder);
+          const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`, {
+            method: "POST",
+            body: form,
+          });
+          const json = await res.json();
+          if (!res.ok) throw new Error(json.error?.message || "Error al subir a Cloudinary.");
+          return {
+            name: file.name,
+            url: json.secure_url,
+            publicId: json.public_id,
+            resourceType: json.resource_type || resourceType,
+            format: json.format || ext,
+            bytes: json.bytes || file.size,
+            mime: file.type || "application/octet-stream",
+            folder,
+            storage: "cloudinary",
+          };
+        }
+        // 3. Respaldo compatible con Firebase Storage si Cloud Functions aún no están desplegadas
+        console.warn("[Cloudinary] Usando respaldo Firebase Storage:", signErr?.message || signErr);
+        const url = await this.uploadFile(file, `${rootFolder}/${kind}`);
+        return {
+          name: file.name,
+          url,
+          publicId: "",
+          resourceType,
+          format: ext,
+          bytes: file.size,
+          mime: file.type || "application/octet-stream",
+          folder: `${rootFolder}/${kind}`,
+          storage: "firebase",
+        };
+      }
+    },
+    async deleteAcademicFile(asset) {
+      if (!asset || asset.storage !== "cloudinary" || !asset.publicId) return { ok: true };
+      const fnM = await import(base + "firebase-functions.js");
+      const functions = fnM.getFunctions(app);
+      const delFn = fnM.httpsCallable(functions, CONFIG.cloudinary?.deleteFunctionName || "deleteCloudinaryAsset");
+      const { data: res } = await delFn({ publicId: asset.publicId, resourceType: asset.resourceType || "image" });
+      return res;
     },
   };
 }
@@ -354,4 +512,6 @@ export const data = {
   newId: () => activeImpl.newId(),
   stamp: () => activeImpl.stamp(),
   uploadFile: (f, prefix) => activeImpl.uploadFile(f, prefix),
+  uploadAcademicFile: (f, opts) => activeImpl.uploadAcademicFile(f, opts),
+  deleteAcademicFile: (asset) => activeImpl.deleteAcademicFile(asset),
 };

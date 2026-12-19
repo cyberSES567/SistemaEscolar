@@ -51,16 +51,43 @@ export const CONFIG = {
   },
 
   evalCategories: [
+    "Examen",
     "Examen escrito",
     "Práctica calificada",
+    "Práctica domiciliaria",
+    "Tarea",
     "Trabajo individual",
     "Trabajo grupal",
     "Exposición",
-    "Proyecto",
     "Participación",
-    "Tarea",
     "Evaluación final",
+    "Otra actividad",
   ],
+
+  // Ponderación institucional de ejemplo (configurable; no es fórmula oficial MINEDU)
+  weightCategories: [
+    { key: "examenes", label: "Exámenes", defaultPct: 40 },
+    { key: "practicas", label: "Prácticas calificadas", defaultPct: 30 },
+    { key: "tareas", label: "Tareas", defaultPct: 20 },
+    { key: "participacion", label: "Participación", defaultPct: 10 },
+  ],
+
+  // Niveles de logro MINEDU (para evaluación por competencias)
+  achievementLevels: [
+    { code: "AD", label: "Logro destacado", min: 18 },
+    { code: "A", label: "Logro esperado", min: 14 },
+    { code: "B", label: "En proceso", min: 11 },
+    { code: "C", label: "En inicio", min: 0 },
+  ],
+
+  cloudinary: {
+    cloudName: "awzutojp",
+    folder: "tareas",
+    apiKey: "", // Opcional si se usa uploadPreset; en cargas firmadas lo provee getCloudinarySignature
+    uploadPreset: "", // Si usas preset sin firma, indícalo aquí; si no, usa la Cloud Function firmada
+    signFunctionName: "getCloudinarySignature",
+    deleteFunctionName: "deleteCloudinaryAsset",
+  },
 
   // 11 Áreas Curriculares Oficiales — MINEDU Secundaria
   mineduAreas: [

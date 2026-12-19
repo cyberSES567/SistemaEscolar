@@ -1,7 +1,11 @@
 import { CONFIG } from "./config.js";
 import { data, isCloud, isDevMode } from "./data.js";
 import { buildTimeSlots, generateSmartSchedule } from "./scheduler.js";
-import { toMinutes, validateAssignment, validateScheduleEntry, validateGradeWrite } from "./validators.js";
+import {
+  toMinutes, validateAssignment, validateScheduleEntry, validateGradeWrite,
+  WEIGHT_KEYS, mapCategoryToWeightKey, validateWeights, computeWeightedAverage,
+  getAchievementLevel, validateEvaluation,
+} from "./validators.js";
 
 /* ====================== utilidades ====================== */
 const $app = document.getElementById("app");
@@ -35,9 +39,22 @@ function peruToday() {
 
 function safeUrl(u) {
   const s = String(u || "");
+  if (/^https:\/\/res\.cloudinary\.com\/awzutojp\//.test(s)) return s;
   if (/^https:\/\/firebasestorage\.googleapis\.com\//.test(s)) return s;
   if (isDevMode() && s.startsWith("data:")) return s;
   return "";
+}
+
+function renderAttachments(list, legacyUrl = "") {
+  const items = Array.isArray(list) ? list : [];
+  const all = items.length ? items : (legacyUrl ? [{ name: "Archivo adjunto", url: legacyUrl }] : []);
+  if (!all.length) return "";
+  return `<div class="row" style="gap:6px;margin-top:6px">${all.map((f) => {
+    const u = safeUrl(f.url);
+    if (!u) return "";
+    const isImg = /^image\//.test(f.mime || "") || /\.(jpe?g|png|webp)$/i.test(f.name || "");
+    return `<a class="btn sm ghost" style="flex:0 0 auto" href="${esc(u)}" target="_blank" rel="noopener noreferrer" download="${esc(f.name || "archivo")}">${isImg ? "🖼️" : "📄"} ${esc(f.name || "Descargar")}</a>`;
+  }).join("")}</div>`;
 }
 
 const AUTH_ERRORS = {
@@ -76,8 +93,8 @@ const progress = (value, max) => {
 
 /* ====================== estado ====================== */
 const EMPTY = () => ({
-  sections: [], staff: [], students: [], courses: [], assignments: [], modules: [], tasks: [],
-  submissions: [], grades: [], attendance: [], conduct: [], announcements: [], schedules: [],
+  sections: [], staff: [], students: [], courses: [], assignments: [], evaluations: [], gradingConfigs: [],
+  modules: [], tasks: [], submissions: [], grades: [], attendance: [], conduct: [], announcements: [], schedules: [],
   tramites: [], auditLogs: [],
 });
 
@@ -87,12 +104,22 @@ const S = {
   loading: true,
   tab: null,
   ...EMPTY(),
-  schoolSettings: { tramitesEnabled: false, strictMode: false, academicYear: CONFIG.academicYear, activePeriod: "B1" },
+  schoolSettings: {
+    tramitesEnabled: false,
+    strictMode: false,
+    academicYear: CONFIG.academicYear,
+    activePeriod: "B1",
+    gradingModel: "weighted",
+    emptyCategoryPolicy: "exclude",
+    defaultWeights: { examenes: 40, practicas: 30, tareas: 20, participacion: 10 },
+  },
   periodFilter: null,
   selectedCourse: "",
   selectedSection: "",
   profAsg: "",
   profPeriod: "",
+  profEvalType: "all",
+  alumnoActFilter: "all",
   asgView: "section",
   asgSection: "",
   asgTeacher: "",
@@ -109,8 +136,13 @@ const S = {
 function resetState() {
   Object.assign(S, EMPTY(), {
     role: null, tab: null, periodFilter: null, selectedCourse: "", selectedSection: "", profAsg: "", profPeriod: "",
+    profEvalType: "all", alumnoActFilter: "all",
     asgView: "section", asgSection: "", asgTeacher: "", studFilter: "", schedSection: "", schedTeacher: "", draft: null, busy: false, errCols: [], diag: null,
-    schoolSettings: { tramitesEnabled: false, strictMode: false, academicYear: CONFIG.academicYear, activePeriod: "B1" },
+    schoolSettings: {
+      tramitesEnabled: false, strictMode: false, academicYear: CONFIG.academicYear, activePeriod: "B1",
+      gradingModel: "weighted", emptyCategoryPolicy: "exclude",
+      defaultWeights: { examenes: 40, practicas: 30, tareas: 20, participacion: 10 },
+    },
   });
 }
 
@@ -173,9 +205,9 @@ function resetForm(form) {
 
 /* ====================== navegación ====================== */
 const NAV = {
-  alumno: [["inicio", "Inicio"], ["aula", "Aula Virtual"], ["horario", "Horario"], ["notas", "Notas"], ["tramites", "Trámites"]],
-  profesor: [["inicio", "Inicio"], ["alumnos", "Mis Alumnos"], ["cursos", "Módulos"], ["tareas", "Tareas"], ["notas", "Notas"], ["asistencia", "Asistencia"], ["horario", "Horario"], ["reportes", "Reportes"]],
-  director: [["inicio", "Dashboard"], ["colegio", "Colegio"], ["docentes", "Docentes"], ["asignaciones", "Asignaciones"], ["alumnos", "Alumnos"], ["horarios", "Horarios"], ["ajustes", "Ajustes"], ["auditoria", "Auditoría"]],
+  alumno: [["inicio", "Inicio"], ["aula", "Aula Virtual"], ["actividades", "Mis actividades"], ["horario", "Horario"], ["notas", "Mis calificaciones"], ["tramites", "Trámites"]],
+  profesor: [["inicio", "Inicio"], ["alumnos", "Mis Alumnos"], ["evaluaciones", "Evaluaciones"], ["cursos", "Módulos"], ["tareas", "Tareas"], ["notas", "Notas"], ["asistencia", "Asistencia"], ["horario", "Horario"], ["reportes", "Reportes"]],
+  director: [["inicio", "Dashboard"], ["colegio", "Colegio"], ["docentes", "Docentes"], ["asignaciones", "Asignaciones"], ["alumnos", "Alumnos"], ["horarios", "Horarios"], ["academico", "Evaluaciones"], ["ajustes", "Ajustes"], ["auditoria", "Auditoría"]],
   secretaria: [["inicio", "Inicio"], ["alumnos", "Matrículas"], ["conducta", "Conducta"], ["tramites", "Trámites"], ["comunicados", "Comunicados"]],
 };
 
@@ -234,6 +266,7 @@ function rescope() {
     if (!st) return;
     add("modules", "modules", ["sectionId", st.sectionId]);
     add("tasks", "tasks", ["sectionId", st.sectionId]);
+    add("evaluations", "evaluations", ["sectionId", st.sectionId]);
     scopeUnsubs.push(data.watchDoc("schedules", st.sectionId, (doc) => { S.schedules = doc ? [doc] : []; scheduleRender(); }, onWatchErr("schedules")));
   } else {
     S.students = []; S.grades = []; S.attendance = []; S.submissions = [];
@@ -265,6 +298,7 @@ function startWatchers(role, u) {
   w("sections", "sections");
   w("courses", "courses");
   w("assignments", "assignments");
+  w("gradingConfigs", "gradingConfigs");
   w("announcements", "announcements", null, { orderBy: ["date", "desc"], limit: 30 });
 
   const email = lower(u.email);
@@ -278,6 +312,7 @@ function startWatchers(role, u) {
   } else if (role === "profesor") {
     w("modules", "modules");
     w("tasks", "tasks");
+    w("evaluations", "evaluations");
     unsubs.push(data.watch("schedules", (rows) => { S.schedules = rows; scheduleRender(); }, null, onWatchErr("schedules")));
   } else if (role === "secretaria") {
     w("students", "students");
@@ -286,6 +321,10 @@ function startWatchers(role, u) {
   } else if (role === "director") {
     w("staff", "staff");
     w("students", "students");
+    w("evaluations", "evaluations");
+    w("tasks", "tasks");
+    w("submissions", "submissions");
+    w("grades", "grades");
     w("tramites", "tramites");
     unsubs.push(data.watch("schedules", (rows) => { S.schedules = rows; scheduleRender(); }, null, onWatchErr("schedules")));
     w("auditLogs", "auditLogs", null, { orderBy: ["at", "desc"], limit: 200 });
@@ -546,11 +585,137 @@ function courseAverages(grades) {
   return [...map.entries()].map(([name, scores]) => ({ name, avg: avg(scores), n: scores.length })).sort((a, b) => a.name.localeCompare(b.name, "es"));
 }
 
+function courseWeights(sectionId, courseId) {
+  const cfg = S.gradingConfigs.find((c) => c.id === `${sectionId}_${courseId}`);
+  return cfg?.weights || S.schoolSettings.defaultWeights || { examenes: 40, practicas: 30, tareas: 20, participacion: 10 };
+}
+
+function effectiveCourseAverage(grades, sectionId, courseId) {
+  const model = S.schoolSettings.gradingModel || "weighted";
+  const policy = S.schoolSettings.emptyCategoryPolicy || "exclude";
+  if (model === "weighted" && sectionId && courseId) {
+    return computeWeightedAverage(grades, courseWeights(sectionId, courseId), { policy });
+  }
+  const av = avg(grades.map((g) => g.score));
+  return {
+    average: av,
+    breakdown: [],
+    policy: "simple",
+    totalGrades: grades.length,
+  };
+}
+
+function formatBreakdown(res) {
+  if (!res || !res.breakdown?.length) return "Promedio simple";
+  const parts = res.breakdown.filter((b) => b.count > 0 || res.policy === "zero").map((b) => `${b.label}: ${b.note}`);
+  return parts.length ? parts.join(" · ") : "Sin evaluaciones";
+}
+
+function subStatusChip(status) {
+  const map = {
+    "Pendiente": "warn",
+    "Entregado": "blue",
+    "Entregado fuera de plazo": "warn",
+    "En revisión": "blue",
+    "Calificado": "ok",
+    "Calificada": "ok",
+    "Requiere corrección": "bad",
+  };
+  return `<span class="chip ${map[status] || ""}">${esc(status)}</span>`;
+}
+
 /* ====================== PANEL DEL ALUMNO ====================== */
 function alumnoView() {
   const stu = currentStudent();
   if (!stu) return noEnroll();
-  return ({ inicio: alumnoInicio, aula: alumnoAula, horario: alumnoHorario, notas: alumnoNotas, tramites: alumnoTramites }[S.tab] || alumnoInicio)(stu);
+  return ({ inicio: alumnoInicio, aula: alumnoAula, actividades: alumnoActividades, horario: alumnoHorario, notas: alumnoNotas, tramites: alumnoTramites }[S.tab] || alumnoInicio)(stu);
+}
+
+function taskDueStr(t) {
+  return t.dueDateTime || (t.dueDate ? `${t.dueDate}T23:59` : "");
+}
+
+function isTaskLate(t) {
+  const d = taskDueStr(t);
+  if (!d) return false;
+  const p = peruNow();
+  const nowStr = `${p.getFullYear()}-${String(p.getMonth() + 1).padStart(2, "0")}-${String(p.getDate()).padStart(2, "0")}T${String(p.getHours()).padStart(2, "0")}:${String(p.getMinutes()).padStart(2, "0")}`;
+  return nowStr > d;
+}
+
+function alumnoActividades(stu) {
+  const f = S.alumnoActFilter || "all";
+  const tsks = S.tasks.filter((t) => t.sectionId === stu.sectionId).sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
+  const evals = S.evaluations.filter((ev) => ev.sectionId === stu.sectionId && (ev.status === "publicada" || ev.status === "cerrada"))
+    .sort((a, b) => String(a.dueDate || a.publishDate || "").localeCompare(String(b.dueDate || b.publishDate || "")));
+
+  const filteredTasks = tsks.filter((t) => {
+    const sub = S.submissions.find((s) => s.taskId === t.id);
+    const late = isTaskLate(t);
+    if (f === "pendientes") return !sub && !late;
+    if (f === "entregadas") return Boolean(sub);
+    if (f === "vencidas") return !sub && late;
+    if (f === "evaluaciones") return false;
+    return true;
+  });
+
+  return `
+    <div class="row" style="align-items:center;margin-bottom:12px">
+      <h2>Mis actividades — Sección ${esc(stu.sectionId)}</h2>
+      <select data-change="alumnoActFilter" style="max-width:240px">
+        ${opts([["all", "Todas las actividades"], ["pendientes", "Tareas pendientes"], ["entregadas", "Tareas entregadas"], ["vencidas", "Tareas vencidas"], ["evaluaciones", "Exámenes y Prácticas"]], f)}
+      </select>
+    </div>
+    ${f !== "evaluaciones" ? `
+      <h3 class="sec">Tareas y trabajos (${filteredTasks.length})</h3>
+      <div class="stack" style="margin-bottom:18px">
+        ${filteredTasks.map((t) => {
+          const sub = S.submissions.find((s) => s.taskId === t.id);
+          const late = isTaskLate(t);
+          const canEdit = sub ? (sub.allowCorrection || (t.allowResubmit && !late) || (sub.grade == null && !late)) : true;
+          const stLabel = sub ? (sub.status || "Entregado") : (late ? "Vencida" : "Pendiente");
+          let action = "";
+          if (sub && sub.status === "Requiere corrección") {
+            action = `<button class="btn sm" data-act="openSubmit" data-id="${esc(t.id)}">Enviar corrección</button>`;
+          } else if (sub && sub.grade != null) {
+            action = `<span class="chip ok">Calificado · ${sub.grade}/20</span>${sub.allowCorrection ? ` <button class="btn sm ghost" data-act="openSubmit" data-id="${esc(t.id)}">Reenviar</button>` : ""}`;
+          } else if (sub) {
+            action = `${canEdit ? `<button class="btn sm ghost" data-act="openSubmit" data-id="${esc(t.id)}">Actualizar entrega</button>` : ""}`;
+          } else {
+            action = `<button class="btn sm" data-act="openSubmit" data-id="${esc(t.id)}">${late ? "Entregar (fuera de plazo)" : "Entregar trabajo"}</button>`;
+          }
+          return `<div class="card">
+            <div class="row" style="align-items:center">
+              <div>
+                <span class="chip blue">${esc(t.courseName)}</span>
+                <span class="chip">${esc(t.evalType || "Tarea")}</span>
+                ${sub ? subStatusChip(stLabel) : `<span class="chip ${late ? "bad" : "warn"}">${stLabel}</span>`}
+                <h3 style="margin-top:6px">${esc(t.title)}</h3>
+                <p class="muted">${esc(t.instructions)}</p>
+                <p class="muted" style="font-size:.76rem;margin-top:4px">Fecha límite: <b>${esc((t.dueDateTime || t.dueDate || "—").replace("T", " "))}</b></p>
+                ${renderAttachments(t.attachments)}
+                ${sub?.teacherComment ? `<p class="muted" style="margin-top:6px">💬 Profesor: "${esc(sub.teacherComment)}"</p>` : ""}
+                ${sub ? renderAttachments(sub.files, sub.fileUrl) : ""}
+              </div>
+              <div style="text-align:right;flex:0 0 auto">${action}</div>
+            </div>
+          </div>`;
+        }).join("") || `<div class="empty">No hay tareas en esta categoría.</div>`}
+      </div>` : ""}
+    ${(f === "all" || f === "evaluaciones") ? `
+      <h3 class="sec">Exámenes, Prácticas y Evaluaciones (${evals.length})</h3>
+      <div class="stack">
+        ${evals.map((ev) => `<div class="card">
+          <span class="chip blue">${esc(ev.courseName)}</span>
+          <span class="chip">${esc(ev.evalType)}</span>
+          <span class="chip">${esc(ev.period)}</span>
+          <span class="chip ${ev.status === "publicada" ? "ok" : "bad"}">${esc(ev.status)}</span>
+          <h3 style="margin-top:6px">${esc(ev.title)}</h3>
+          <p class="muted">${esc(ev.description || "")}</p>
+          <p class="muted" style="font-size:.76rem;margin-top:4px">Puntaje máx.: <b>${ev.maxScore ?? 20}</b>${ev.dueDate ? ` · Fecha: <b>${esc(ev.dueDate.replace("T", " "))}</b>` : ""}</p>
+          ${renderAttachments(ev.attachments)}
+        </div>`).join("") || `<div class="empty">No hay exámenes o prácticas programadas.</div>`}
+      </div>` : ""}`;
 }
 
 function alumnoInicio(stu) {
@@ -641,7 +806,7 @@ function alumnoAula(stu) {
         else if (late) action = `<span class="chip bad">Plazo vencido</span>`;
         else action = `<button class="btn sm" data-act="openSubmit" data-id="${esc(t.id)}">Entregar tarea</button>`;
         return `<div class="card"><div class="row" style="align-items:center">
-          <div><b>${esc(t.title)}</b><p class="muted">${esc(t.instructions)}</p><span class="muted" style="font-size:.76rem">Fecha límite: ${esc(t.dueDate)}</span>${sub?.teacherComment ? `<p class="muted" style="margin-top:4px">💬 ${esc(sub.teacherComment)}</p>` : ""}</div>
+          <div><b>${esc(t.title)}</b><p class="muted">${esc(t.instructions)}</p><span class="muted" style="font-size:.76rem">Fecha límite: ${esc((t.dueDateTime || t.dueDate || "").replace("T", " "))}</span>${renderAttachments(t.attachments)}${sub?.teacherComment ? `<p class="muted" style="margin-top:4px">💬 ${esc(sub.teacherComment)}</p>` : ""}</div>
           <div style="text-align:right">${action}</div></div></div>`;
       }).join("") || `<div class="empty">Sin tareas asignadas.</div>`}
     </div>`;
@@ -658,22 +823,37 @@ function alumnoNotas(stu) {
   const myGrades = S.grades
     .filter((g) => period === "all" || g.period === period)
     .sort((a, b) => String(a.courseName).localeCompare(String(b.courseName), "es") || (b.createdAt || 0) - (a.createdAt || 0));
-  const avgs = courseAverages(myGrades);
-  const general = avg(avgs.map((a) => a.avg));
   const asgs = S.assignments.filter((a) => a.sectionId === stu.sectionId);
   const teacherForCourse = (courseName) => asgs.find((a) => a.courseName === courseName)?.teacherName || "Por asignar";
 
+  const courseGroups = new Map();
+  myGrades.forEach((g) => {
+    const k = g.courseId || g.courseName;
+    if (!courseGroups.has(k)) courseGroups.set(k, { courseId: g.courseId, name: g.courseName, list: [] });
+    courseGroups.get(k).list.push(g);
+  });
+  const avgs = [...courseGroups.values()].map((cg) => {
+    const res = effectiveCourseAverage(cg.list, stu.sectionId, cg.courseId);
+    return { name: cg.name, n: cg.list.length, avg: res.average, res };
+  }).sort((a, b) => a.name.localeCompare(b.name, "es"));
+
+  const general = avg(avgs.map((a) => a.avg));
+
   return `
     <div class="row" style="align-items:center;margin-bottom:12px">
-      <h2>Libreta de Notas ${S.schoolSettings.academicYear || ""} (Escala 0–20 · Mín. ${CONFIG.gradingScale.passing})</h2>
+      <h2>Mis Calificaciones ${S.schoolSettings.academicYear || ""} (Escala 0–20 · Mín. ${CONFIG.gradingScale.passing})</h2>
       <select data-change="periodFilter" style="max-width:210px"><option value="all" ${period === "all" ? "selected" : ""}>Todos los periodos</option>${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select>
     </div>
     ${general !== null ? `<div class="card" style="margin-bottom:14px"><div class="row" style="align-items:center"><div><b>Promedio general del periodo</b><p class="muted">Escala vigesimal 0 a 20 (aprobatorio ≥ ${CONFIG.gradingScale.passing})</p></div><div style="text-align:right"><span class="chip ${gradeBand(general).cls}">${general} / 20 · ${general >= CONFIG.gradingScale.passing ? "Aprobado" : "Desaprobado"}</span></div></div></div>` : ""}
     <h3 class="sec">Promedio por asignatura</h3>
-    ${tbl(["Asignatura", "Profesor", "Evaluaciones", "Promedio", "Estado"], avgs.map((a) => {
+    ${tbl(["Asignatura", "Profesor", "Evaluaciones", "Promedio", "Logro", "Cómo se obtuvo", "Estado"], avgs.map((a) => {
       const b = gradeBand(a.avg);
+      const ach = getAchievementLevel(a.avg);
       const passed = a.avg >= CONFIG.gradingScale.passing;
-      return `<tr><td><b>${esc(a.name)}</b></td><td class="muted">${esc(teacherForCourse(a.name))}</td><td>${a.n}</td><td><b>${a.avg} / 20</b></td><td><span class="chip ${b.cls}">${passed ? "Aprobado" : "Desaprobado"} · ${b.label}</span></td></tr>`;
+      return `<tr><td><b>${esc(a.name)}</b></td><td class="muted">${esc(teacherForCourse(a.name))}</td><td>${a.n}</td><td><b>${a.avg} / 20</b></td>
+        <td>${ach ? `<span class="chip ${ach.cls}">${ach.code}</span>` : "—"}</td>
+        <td class="muted" style="font-size:.76rem">${esc(formatBreakdown(a.res))}</td>
+        <td><span class="chip ${b.cls}">${passed ? "Aprobado" : "Desaprobado"}</span></td></tr>`;
     }).join(""))}
     <h3 class="sec">Detalle de evaluaciones</h3>
     ${tbl(["Asignatura", "Periodo", "Evaluación", "Tipo", "Nota", "Profesor", "Comentario docente"], myGrades.map((g) => {
@@ -703,7 +883,57 @@ function alumnoTramites() {
 
 /* ====================== PANEL DEL PROFESOR ====================== */
 function profesorView() {
-  return ({ inicio: profInicio, alumnos: profAlumnos, cursos: profCursos, tareas: profTareas, notas: profNotas, asistencia: profAsistencia, horario: profHorario, reportes: profReportes }[S.tab] || profInicio)();
+  return ({ inicio: profInicio, alumnos: profAlumnos, evaluaciones: profEvaluaciones, cursos: profCursos, tareas: profTareas, notas: profNotas, asistencia: profAsistencia, horario: profHorario, reportes: profReportes }[S.tab] || profInicio)();
+}
+
+function profEvaluaciones() {
+  const mine = myAsg();
+  if (!mine.length) return noAsg();
+  const a = mine.find((x) => x.id === S.profAsg) || mine[0];
+  const period = S.profPeriod || activePeriod();
+  const typeF = S.profEvalType || "all";
+  const list = S.evaluations
+    .filter((ev) => ev.sectionId === a.sectionId && ev.courseId === a.courseId && (period === "all" || ev.period === period) && (typeF === "all" || ev.evalType === typeF))
+    .sort((x, y) => (y.createdAt || 0) - (x.createdAt || 0));
+
+  const statusChip = (st) => {
+    const cls = st === "publicada" ? "ok" : st === "cerrada" ? "bad" : "warn";
+    return `<span class="chip ${cls}">${esc(st)}</span>`;
+  };
+
+  return `
+    <div class="row" style="align-items:center;margin-bottom:12px">
+      <h2>Evaluaciones — ${esc(a.courseName)} (${esc(a.sectionId)})</h2>
+      <button class="btn sm" data-act="openNewEval" style="max-width:210px">+ Nueva Evaluación</button>
+    </div>
+    <div class="row" style="align-items:end;margin-bottom:12px">
+      ${asgSelect()}
+      <label class="lbl" style="max-width:200px">Bimestre<select data-change="profPeriod"><option value="all" ${period === "all" ? "selected" : ""}>Todos</option>${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select></label>
+      <label class="lbl" style="max-width:220px">Tipo<select data-change="profEvalType"><option value="all" ${typeF === "all" ? "selected" : ""}>Todos los tipos</option>${opts(CONFIG.evalCategories.map((c) => [c, c]), typeF)}</select></label>
+    </div>
+    <div class="stack">
+      ${list.map((ev) => `<div class="card">
+        <div class="row" style="align-items:center">
+          <div>
+            ${statusChip(ev.status || "publicada")}
+            <span class="chip blue">${esc(ev.evalType)}</span>
+            <span class="chip">${esc(ev.period)}</span>
+            ${ev.weight ? `<span class="chip">${ev.weight}%</span>` : ""}
+            <h3 style="margin-top:6px">${esc(ev.title)}</h3>
+            <p class="muted">${esc(ev.description || "Sin instrucciones adicionales.")}</p>
+            <p class="muted" style="font-size:.76rem;margin-top:4px">
+              Puntaje máx.: <b>${ev.maxScore ?? 20}</b> · Publicación: ${esc(ev.publishDate || "—")}${ev.dueDate ? ` · Entrega límite: <b>${esc(ev.dueDate.replace("T", " "))}</b>` : ""}
+            </p>
+            ${renderAttachments(ev.attachments)}
+          </div>
+          <div style="text-align:right;flex:0 0 auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+            ${ev.status !== "publicada" ? `<button class="btn sm ok" data-act="setEvalStatus" data-id="${esc(ev.id)}" data-status="publicada">Publicar</button>` : `<button class="btn sm ghost" data-act="setEvalStatus" data-id="${esc(ev.id)}" data-status="cerrada">Cerrar</button>`}
+            <button class="btn sm ghost" data-act="openEditEval" data-id="${esc(ev.id)}">Editar</button>
+            <button class="btn sm bad" data-act="delEval" data-id="${esc(ev.id)}">Eliminar</button>
+          </div>
+        </div>
+      </div>`).join("") || `<div class="empty">No hay evaluaciones registradas para estos filtros.</div>`}
+    </div>`;
 }
 
 function profAlumnos() {
@@ -778,21 +1008,37 @@ function profTareas() {
   const mine = myAsg();
   if (!mine.length) return noAsg();
   const a = mine.find((x) => x.id === S.profAsg) || mine[0];
-  const tsks = S.tasks.filter((t) => t.sectionId === a.sectionId && t.courseId === a.courseId).sort((x, y) => String(x.dueDate).localeCompare(String(y.dueDate)));
+  const period = S.profPeriod || activePeriod();
+  const tsks = S.tasks
+    .filter((t) => t.sectionId === a.sectionId && t.courseId === a.courseId && (period === "all" || !t.period || t.period === period))
+    .sort((x, y) => String(x.dueDate).localeCompare(String(y.dueDate)));
   const ids = new Set(tsks.map((t) => t.id));
   const subs = S.submissions.filter((s) => ids.has(s.taskId)).sort((x, y) => (y.createdAt || 0) - (x.createdAt || 0));
   return `
     <div class="row" style="align-items:center;margin-bottom:12px"><h2>Tareas y Entregas</h2><button class="btn sm" data-act="openNewTask" style="max-width:200px">+ Nueva Tarea</button></div>
-    ${asgSelect()}
-    <div class="stack" style="margin:8px 0 18px">${tsks.map((t) => `<div class="card"><div class="row" style="align-items:center"><div><b>${esc(t.title)}</b> <span class="chip">Vence ${esc(t.dueDate)}</span><p class="muted">${esc(t.instructions)}</p></div><div style="text-align:right;flex:0 0 auto"><button class="btn sm bad" data-act="delTask" data-id="${esc(t.id)}">Eliminar</button></div></div></div>`).join("") || `<div class="empty">Sin tareas para este curso.</div>`}</div>
-    <h3 class="sec">Seguimiento de entregas</h3>
-    ${tbl(["Alumno", "Tarea", "Entrega", "Estado", "Nota (0–20)", "Acción"], subs.map((s) => {
-      const url = safeUrl(s.fileUrl);
-      return `<tr><td>${esc(s.studentName)}</td><td>${esc(s.taskTitle)}</td>
-        <td>${url ? `<a class="btn sm ghost" href="${esc(url)}" target="_blank" rel="noopener noreferrer">📎 Ver archivo</a> ` : ""}${esc(s.answer || (url ? "" : "—"))}</td>
-        <td><span class="chip ${s.grade != null ? "ok" : "warn"}">${esc(s.status)}</span></td>
-        <td><b>${s.grade != null ? `${s.grade}/20` : "—"}</b></td>
-        <td><button class="btn sm" data-act="gradeSub" data-id="${esc(s.id)}">Calificar</button></td></tr>`;
+    <div class="row" style="align-items:end;margin-bottom:10px">
+      ${asgSelect()}
+      <label class="lbl" style="max-width:200px">Bimestre<select data-change="profPeriod"><option value="all" ${period === "all" ? "selected" : ""}>Todos</option>${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select></label>
+    </div>
+    <div class="stack" style="margin:8px 0 18px">${tsks.map((t) => `<div class="card"><div class="row" style="align-items:center">
+      <div>
+        <b>${esc(t.title)}</b>
+        <span class="chip blue">${esc(t.evalType || "Tarea")}</span>
+        <span class="chip">Vence ${esc((t.dueDateTime || t.dueDate || "").replace("T", " "))}</span>
+        ${t.allowResubmit ? `<span class="chip ok">Reenvío permitido</span>` : ""}
+        <p class="muted" style="margin-top:4px">${esc(t.instructions)}</p>
+        ${renderAttachments(t.attachments)}
+      </div>
+      <div style="text-align:right;flex:0 0 auto"><button class="btn sm bad" data-act="delTask" data-id="${esc(t.id)}">Eliminar</button></div></div></div>`).join("") || `<div class="empty">Sin tareas para este curso y bimestre.</div>`}</div>
+    <h3 class="sec">Seguimiento de entregas (${subs.length})</h3>
+    ${tbl(["Alumno", "Tarea", "Entrega y archivos", "Estado", "Nota (0–20)", "Acción"], subs.map((s) => {
+      const filesHtml = renderAttachments(s.files, s.fileUrl);
+      const dt = s.submittedAt ? new Date(s.submittedAt).toLocaleString("es-PE", { timeZone: CONFIG.timezone }) : "";
+      return `<tr><td><b>${esc(s.studentName)}</b>${dt ? `<div class="muted" style="font-size:.72rem">${esc(dt)}</div>` : ""}</td><td>${esc(s.taskTitle)}</td>
+        <td>${esc(s.answer || "")}${filesHtml || (s.answer ? "" : `<span class="muted">—</span>`)}</td>
+        <td>${subStatusChip(s.status || "En revisión")}</td>
+        <td><b>${s.grade != null ? `${s.grade}/20` : "—"}</b>${s.teacherComment ? `<div class="muted" style="font-size:.72rem">💬 ${esc(s.teacherComment)}</div>` : ""}</td>
+        <td><button class="btn sm" data-act="gradeSub" data-id="${esc(s.id)}">Calificar / Revisar</button></td></tr>`;
     }).join(""))}`;
 }
 
@@ -806,6 +1052,10 @@ function profNotas() {
   const rows = allCourseGrades
     .filter((g) => period === "all" || g.period === period)
     .sort((x, y) => String(x.studentName).localeCompare(String(y.studentName), "es") || (y.createdAt || 0) - (x.createdAt || 0));
+  const w = courseWeights(a.sectionId, a.courseId);
+  const policyLabel = (S.schoolSettings.emptyCategoryPolicy || "exclude") === "zero"
+    ? "Categorías sin notas cuentan como 0"
+    : "Categorías sin notas se excluyen y se renormalizan los porcentajes activos";
 
   return `
     <div class="row" style="align-items:center;margin-bottom:8px">
@@ -813,6 +1063,20 @@ function profNotas() {
       <select data-change="profPeriod" style="max-width:200px"><option value="all" ${period === "all" ? "selected" : ""}>Todos los periodos</option>${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select>
     </div>
     ${asgSelect()}
+    <div class="card" style="margin:12px 0">
+      <div class="row" style="align-items:center;margin-bottom:6px">
+        <div>
+          <h3>Ponderaciones de ${esc(a.courseName)} (${esc(a.sectionId)})</h3>
+          <p class="muted">Modelo institucional configurable (no es fórmula oficial MINEDU). Política actual: <b>${esc(policyLabel)}</b>.</p>
+        </div>
+      </div>
+      <form data-form="saveCourseWeights" class="row" style="align-items:end;margin-top:8px">
+        <input type="hidden" name="sectionId" value="${esc(a.sectionId)}">
+        <input type="hidden" name="courseId" value="${esc(a.courseId)}">
+        ${WEIGHT_KEYS.map(({ key, label }) => `<label class="lbl">${esc(label)} (%)<input name="w_${key}" type="number" min="0" max="100" step="1" value="${esc(w[key] ?? 0)}" required></label>`).join("")}
+        <button class="btn sm" type="submit">Guardar %</button>
+      </form>
+    </div>
     <div class="card" style="margin:12px 0">
       <form data-form="saveGrades" class="stack">
         <div class="row" style="align-items:end">
@@ -828,11 +1092,16 @@ function profNotas() {
       </form>
     </div>
     <h3 class="sec">Promedios — ${esc(a.courseName)} · ${esc(a.sectionId)}</h3>
-    ${tbl(["Alumno", "Evaluaciones", "Promedio", "Estado"], students.map((st) => {
+    ${tbl(["Alumno", "Evaluaciones", "Promedio", "Logro MINEDU", "Cómo se obtuvo", "Estado"], students.map((st) => {
       const sg = rows.filter((g) => lower(g.studentEmail) === lower(st.email));
-      const av = avg(sg.map((g) => g.score));
+      const res = effectiveCourseAverage(sg, a.sectionId, a.courseId);
+      const av = res.average;
       const b = gradeBand(av);
-      return `<tr><td><b>${esc(st.name)}</b></td><td>${sg.length}</td><td><b>${av !== null ? `${av} / 20` : "—"}</b></td><td>${av !== null ? `<span class="chip ${b.cls}">${av >= CONFIG.gradingScale.passing ? "Aprobado" : "Desaprobado"} · ${b.label}</span>` : `<span class="muted">Sin notas</span>`}</td></tr>`;
+      const ach = getAchievementLevel(av);
+      return `<tr><td><b>${esc(st.name)}</b></td><td>${sg.length}</td><td><b>${av !== null ? `${av} / 20` : "—"}</b></td>
+        <td>${ach ? `<span class="chip ${ach.cls}">${ach.code} · ${ach.label}</span>` : "—"}</td>
+        <td class="muted" style="font-size:.76rem">${esc(formatBreakdown(res))}</td>
+        <td>${av !== null ? `<span class="chip ${b.cls}">${av >= CONFIG.gradingScale.passing ? "Aprobado" : "Desaprobado"}</span>` : `<span class="muted">Sin notas</span>`}</td></tr>`;
     }).join(""))}
     <h3 class="sec">Historial de calificaciones — ${esc(a.courseName)} · ${esc(a.sectionId)}</h3>
     ${tbl(["Alumno", "Periodo", "Evaluación", "Tipo", "Nota", "Comentario", ""], rows.map((g) => {
@@ -882,7 +1151,7 @@ function profReportes() {
 
 /* ====================== PANEL DEL DIRECTOR ====================== */
 function directorView() {
-  return ({ inicio: dirInicio, colegio: dirColegio, docentes: dirDocentes, asignaciones: dirAsignaciones, alumnos: dirAlumnos, horarios: dirHorarios, ajustes: dirAjustes, auditoria: dirAuditoria }[S.tab] || dirInicio)();
+  return ({ inicio: dirInicio, colegio: dirColegio, docentes: dirDocentes, asignaciones: dirAsignaciones, alumnos: dirAlumnos, horarios: dirHorarios, academico: dirAcademico, ajustes: dirAjustes, auditoria: dirAuditoria }[S.tab] || dirInicio)();
 }
 
 function dirInicio() {
@@ -1159,6 +1428,64 @@ function dirHorarios() {
       : `<div class="empty">Aún no hay clases programadas. Usa "Agregar clase" arriba o pulsa "Generar borrador".</div>`}`;
 }
 
+function dirAcademico() {
+  const period = S.periodFilter || activePeriod();
+  const w = S.schoolSettings.defaultWeights || { examenes: 40, practicas: 30, tareas: 20, participacion: 10 };
+  const evals = S.evaluations.filter((e) => period === "all" || e.period === period);
+  const subsPending = S.submissions.filter((s) => s.grade == null && s.status !== "Calificado" && s.status !== "Calificada");
+  const periodGrades = S.grades.filter((g) => period === "all" || g.period === period);
+
+  const bySection = getSections().map((sec) => {
+    const sg = periodGrades.filter((g) => g.sectionId === sec.id);
+    const av = avg(sg.map((g) => g.score));
+    return { id: sec.id, count: sg.length, avg: av };
+  }).filter((x) => x.count > 0);
+
+  const byCourse = getCourses().map((c) => {
+    const cg = periodGrades.filter((g) => g.courseId === c.id);
+    const av = avg(cg.map((g) => g.score));
+    return { name: c.name, count: cg.length, avg: av };
+  }).filter((x) => x.count > 0);
+
+  return `
+    <div class="row" style="align-items:center;margin-bottom:12px">
+      <h2>Supervisión Académica y Evaluaciones</h2>
+      <select data-change="periodFilter" style="max-width:210px"><option value="all" ${period === "all" ? "selected" : ""}>Todos los periodos</option>${opts(CONFIG.periods.map((p) => [p.id, p.name]), period)}</select>
+    </div>
+    <div class="grid4" style="margin-bottom:16px">
+      <div class="card kpi"><span class="muted">Evaluaciones creadas</span><b>${evals.length}</b></div>
+      <div class="card kpi"><span class="muted">Tareas publicadas</span><b>${S.tasks.length}</b></div>
+      <div class="card kpi"><span class="muted">Entregas por calificar</span><b>${subsPending.length}</b></div>
+      <div class="card kpi"><span class="muted">Notas registradas</span><b>${periodGrades.length}</b></div>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <h3>Ponderaciones institucionales predeterminadas (Suma 100 %)</h3>
+      <p class="muted" style="margin:4px 0 10px">Configuración institucional de ejemplo (no es fórmula oficial MINEDU; el modelo de competencias AD/A/B/C sigue disponible).</p>
+      <form data-form="saveDefaultWeights" class="stack">
+        <div class="row" style="align-items:end">
+          ${WEIGHT_KEYS.map(({ key, label }) => `<label class="lbl">${esc(label)} (%)<input name="w_${key}" type="number" min="0" max="100" step="1" value="${esc(w[key] ?? 0)}" required></label>`).join("")}
+        </div>
+        <div class="row" style="align-items:end">
+          <label class="lbl">Modelo de cálculo<select name="gradingModel">${opts([["weighted", "Promedio ponderado institucional"], ["simple", "Promedio aritmético simple"]], S.schoolSettings.gradingModel || "weighted")}</select></label>
+          <label class="lbl">Política si una categoría no tiene notas<select name="emptyCategoryPolicy">${opts([["exclude", "Excluir categoría y renormalizar activas"], ["zero", "Considerar 0 en categoría vacía"]], S.schoolSettings.emptyCategoryPolicy || "exclude")}</select></label>
+          <button class="btn" type="submit">Guardar configuración</button>
+        </div>
+      </form>
+    </div>
+    <div class="grid2" style="margin-bottom:16px">
+      <div><h3 class="sec">Promedios por sección</h3>
+        ${tbl(["Sección", "Notas", "Promedio", "Rendimiento"], bySection.map((x) => { const b = gradeBand(x.avg); return `<tr><td><b>${esc(x.id)}</b></td><td>${x.count}</td><td><b>${x.avg} / 20</b></td><td><span class="chip ${b.cls}">${b.label}</span></td></tr>`; }).join(""))}
+      </div>
+      <div><h3 class="sec">Promedios por asignatura</h3>
+        ${tbl(["Asignatura", "Notas", "Promedio", "Rendimiento"], byCourse.map((x) => { const b = gradeBand(x.avg); return `<tr><td><b>${esc(x.name)}</b></td><td>${x.count}</td><td><b>${x.avg} / 20</b></td><td><span class="chip ${b.cls}">${b.label}</span></td></tr>`; }).join(""))}
+      </div>
+    </div>
+    <h3 class="sec">Evaluaciones creadas por los profesores (${evals.length})</h3>
+    ${tbl(["Título", "Tipo", "Asignatura", "Sección", "Docente", "Bimestre", "Estado"], evals.map((ev) => `<tr><td><b>${esc(ev.title)}</b></td><td>${esc(ev.evalType)}</td><td>${esc(ev.courseName)}</td><td>${esc(ev.sectionId)}</td><td class="muted">${esc(ev.teacherName || ev.teacherEmail)}</td><td>${esc(ev.period)}</td><td><span class="chip">${esc(ev.status || "publicada")}</span></td></tr>`).join(""))}
+    <h3 class="sec">Entregas pendientes de calificación (${subsPending.length})</h3>
+    ${tbl(["Alumno", "Tarea", "Sección", "Estado"], subsPending.slice(0, 50).map((s) => `<tr><td>${esc(s.studentName)}</td><td>${esc(s.taskTitle)}</td><td>${esc(s.sectionId)}</td><td>${subStatusChip(s.status || "En revisión")}</td></tr>`).join(""))}`;
+}
+
 function dirAjustes() {
   const strict = strictOn();
   return `
@@ -1379,24 +1706,105 @@ const A = {
       <label class="lbl">Título<input name="title" required maxlength="160"></label>
       <label class="lbl">Descripción<textarea name="description" rows="2" required maxlength="1500"></textarea></label>${modalButtons("Publicar")}`);
   },
+  openNewEval: () => {
+    const a = myAsg().find((x) => x.id === S.profAsg) || myAsg()[0];
+    $modal.innerHTML = modalSheet("saveEval", "", `<h3>Nueva Evaluación</h3>
+      <label class="lbl">Asignatura y sección<select name="asgId">${opts(myAsg().map((x) => [x.id, `${x.courseName} — ${x.sectionId}`]), a?.id)}</select></label>
+      <div class="row">
+        <label class="lbl">Bimestre<select name="period">${opts(CONFIG.periods.map((p) => [p.id, p.name]), activePeriod())}</select></label>
+        <label class="lbl">Tipo<select name="evalType">${opts(CONFIG.evalCategories.map((c) => [c, c]), "Examen")}</select></label>
+      </div>
+      <label class="lbl">Título<input name="title" required maxlength="160" placeholder="Ej. Examen Bimestral de Álgebra"></label>
+      <label class="lbl">Descripción e instrucciones<textarea name="description" rows="2" maxlength="1500"></textarea></label>
+      <div class="row">
+        <label class="lbl">Publicación<input name="publishDate" type="date" value="${peruToday()}"></label>
+        <label class="lbl">Fecha y hora límite<input name="dueDate" type="datetime-local"></label>
+      </div>
+      <div class="row">
+        <label class="lbl">Puntaje máximo<input name="maxScore" type="number" min="1" max="100" value="20" required></label>
+        <label class="lbl">Ponderación (%)<input name="weight" type="number" min="0" max="100" value="20"></label>
+        <label class="lbl">Estado<select name="status"><option value="publicada">Publicada</option><option value="borrador">Borrador</option><option value="cerrada">Cerrada</option></select></label>
+      </div>
+      <label class="lbl">Archivos adjuntos (JPG, PNG, PDF, DOC, DOCX)<input name="files" type="file" multiple accept=".pdf,.doc,.docx,image/jpeg,image/png,image/webp"></label>
+      ${modalButtons("Guardar Evaluación")}`);
+  },
+  openEditEval: (d) => {
+    const ev = S.evaluations.find((x) => x.id === d.id);
+    if (!ev) return toast("Evaluación no encontrada.", "bad");
+    $modal.innerHTML = modalSheet("saveEval", ev.id, `<h3>Editar Evaluación</h3>
+      <input type="hidden" name="asgId" value="${esc(`${ev.sectionId}_${ev.courseId}`)}">
+      <div class="row">
+        <label class="lbl">Bimestre<select name="period">${opts(CONFIG.periods.map((p) => [p.id, p.name]), ev.period)}</select></label>
+        <label class="lbl">Tipo<select name="evalType">${opts(CONFIG.evalCategories.map((c) => [c, c]), ev.evalType)}</select></label>
+      </div>
+      <label class="lbl">Título<input name="title" required maxlength="160" value="${esc(ev.title)}"></label>
+      <label class="lbl">Descripción e instrucciones<textarea name="description" rows="2" maxlength="1500">${esc(ev.description || "")}</textarea></label>
+      <div class="row">
+        <label class="lbl">Publicación<input name="publishDate" type="date" value="${esc(ev.publishDate || peruToday())}"></label>
+        <label class="lbl">Fecha y hora límite<input name="dueDate" type="datetime-local" value="${esc(ev.dueDate || "")}"></label>
+      </div>
+      <div class="row">
+        <label class="lbl">Puntaje máximo<input name="maxScore" type="number" min="1" max="100" value="${esc(ev.maxScore ?? 20)}" required></label>
+        <label class="lbl">Ponderación (%)<input name="weight" type="number" min="0" max="100" value="${esc(ev.weight ?? 0)}"></label>
+        <label class="lbl">Estado<select name="status">${opts([["publicada", "Publicada"], ["borrador", "Borrador"], ["cerrada", "Cerrada"]], ev.status || "publicada")}</select></label>
+      </div>
+      <label class="lbl">Agregar más archivos (JPG, PNG, PDF, DOC, DOCX)<input name="files" type="file" multiple accept=".pdf,.doc,.docx,image/jpeg,image/png,image/webp"></label>
+      ${modalButtons("Actualizar Evaluación")}`);
+  },
+  setEvalStatus: async (d) => {
+    const ev = S.evaluations.find((x) => x.id === d.id);
+    if (!ev) return;
+    const chk = validateEvaluation({ ...ev, status: d.status }, { actorRole: S.role, actorEmail: myEmail(), assignments: S.assignments, staff: S.staff });
+    if (!chk.ok) return toast(chk.error, "bad");
+    try {
+      await data.set("evaluations", ev.id, { status: d.status, updatedAt: data.stamp() });
+      await logAudit("EVAL_STATUS", `${ev.title} -> ${d.status}`);
+      toast(`Evaluación marcada como ${d.status}`, "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
+  delEval: async (d) => {
+    const ev = S.evaluations.find((x) => x.id === d.id);
+    if (!ev || !confirm(`¿Eliminar la evaluación "${ev.title}"?`)) return;
+    try {
+      await data.remove("evaluations", ev.id);
+      await logAudit("DELETE_EVALUATION", ev.title);
+      toast("Evaluación eliminada", "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
   openNewTask: () => {
     $modal.innerHTML = modalSheet("newTask", "", `<h3>Nueva Tarea</h3>
       <label class="lbl">Curso y sección<select name="asgId">${opts(myAsg().map((a) => [a.id, `${a.courseName} — ${a.sectionId}`]), S.profAsg)}</select></label>
-      <label class="lbl">Título<input name="title" required maxlength="160"></label>
+      <div class="row">
+        <label class="lbl">Bimestre<select name="period">${opts(CONFIG.periods.map((p) => [p.id, p.name]), activePeriod())}</select></label>
+        <label class="lbl">Tipo<select name="evalType">${opts(["Tarea", "Práctica domiciliaria", "Trabajo individual", "Trabajo grupal", "Proyecto"].map((c) => [c, c]), "Tarea")}</select></label>
+      </div>
+      <label class="lbl">Título<input name="title" required maxlength="160" placeholder="Ej. Investigación sobre el sistema solar"></label>
       <label class="lbl">Instrucciones<textarea name="instructions" rows="2" required maxlength="1500"></textarea></label>
-      <label class="lbl">Fecha límite<input name="dueDate" type="date" min="${peruToday()}" required></label>${modalButtons("Crear Tarea")}`);
+      <div class="row">
+        <label class="lbl">Fecha y hora límite<input name="dueDateTime" type="datetime-local" min="${peruToday()}T00:00" required></label>
+        <label class="chk" style="margin-top:24px"><input type="checkbox" name="allowResubmit"> Permitir reenvío / corrección</label>
+      </div>
+      <label class="lbl">Materiales adjuntos (JPG, PNG, PDF, DOC, DOCX)<input name="files" type="file" multiple accept=".pdf,.doc,.docx,image/jpeg,image/png,image/webp"></label>
+      ${modalButtons("Crear Tarea")}`);
   },
   openSubmit: (d) => {
     const t = S.tasks.find((x) => x.id === d.id);
+    const prev = S.submissions.find((s) => s.taskId === d.id);
     $modal.innerHTML = modalSheet("submitTask", d.id, `<h3>Entregar: ${esc(t?.title || "")}</h3>
-      <label class="lbl">Respuesta escrita<textarea name="answer" rows="3" maxlength="5000" placeholder="Escribe tu respuesta..."></textarea></label>
-      <label class="lbl">Archivo adjunto (PDF/Imagen, máx 5 MB)<input name="file" type="file" accept=".pdf,image/jpeg,image/png,image/webp"></label>${modalButtons("Enviar Entrega")}`);
+      <label class="lbl">Comentarios / Respuesta escrita<textarea name="answer" rows="3" maxlength="5000" placeholder="Escribe tu respuesta o comentario...">${esc(prev?.answer || "")}</textarea></label>
+      <label class="lbl">Archivos adjuntos (JPG, PNG, PDF, DOC, DOCX · máx 10 MB)<input name="files" type="file" multiple accept=".pdf,.doc,.docx,image/jpeg,image/png,image/webp"></label>${modalButtons("Enviar Entrega")}`);
   },
   gradeSub: (d) => {
     const s = S.submissions.find((x) => x.id === d.id);
-    $modal.innerHTML = modalSheet("gradeSub", d.id, `<h3>Calificar entrega de ${esc(s?.studentName || "")}</h3>
-      <label class="lbl">Nota (0–20)<input name="grade" type="number" min="0" max="20" step="0.5" required value="${s?.grade ?? ""}"></label>
-      <label class="lbl">Comentario docente<textarea name="teacherComment" rows="2" maxlength="500">${esc(s?.teacherComment || "")}</textarea></label>${modalButtons("Guardar Nota")}`);
+    $modal.innerHTML = modalSheet("gradeSub", d.id, `<h3>Revisar entrega de ${esc(s?.studentName || "")}</h3>
+      <p class="muted">${esc(s?.taskTitle || "")}</p>
+      <div class="row">
+        <label class="lbl">Estado<select name="status">${opts([["Calificado", "Calificado"], ["En revisión", "En revisión"], ["Requiere corrección", "Requiere corrección"]], s?.status === "Requiere corrección" ? "Requiere corrección" : "Calificado")}</select></label>
+        <label class="lbl">Nota (0–20)<input name="grade" type="number" min="0" max="20" step="0.5" value="${s?.grade ?? ""}"></label>
+      </div>
+      <label class="lbl">Observaciones del profesor<textarea name="teacherComment" rows="2" maxlength="500">${esc(s?.teacherComment || "")}</textarea></label>
+      <label class="chk"><input type="checkbox" name="allowCorrection" ${s?.allowCorrection ? "checked" : ""}> Autorizar nueva entrega / corrección del alumno</label>
+      ${modalButtons("Guardar Revisión")}`);
   },
   delMod: async (d) => { if (confirm("¿Eliminar este módulo?")) try { await data.remove("modules", d.id); toast("Módulo eliminado", "ok"); } catch (e) { toast(fmtErr(e), "bad"); } },
   delTask: async (d) => { if (confirm("¿Eliminar esta tarea?")) try { await data.remove("tasks", d.id); toast("Tarea eliminada", "ok"); } catch (e) { toast(fmtErr(e), "bad"); } },
@@ -1571,6 +1979,8 @@ document.addEventListener("click", (e) => {
 const C = {
   periodFilter: (el) => { S.periodFilter = el.value; scheduleRender(); },
   profPeriod: (el) => { S.profPeriod = el.value; scheduleRender(); },
+  profEvalType: (el) => { S.profEvalType = el.value; scheduleRender(); },
+  alumnoActFilter: (el) => { S.alumnoActFilter = el.value; scheduleRender(); },
   profAsg: (el) => { S.profAsg = el.value; ensureProfSelection(); scheduleRender(); },
   selAttSection: (el) => { S.selectedSection = el.value; rescope(); scheduleRender(); },
   asgView: (el) => { S.asgView = el.value; scheduleRender(); },
@@ -1856,14 +2266,103 @@ const F = {
     });
     closeModal(); toast("Módulo publicado", "ok");
   },
+  saveEval: async (fd, form) => {
+    const a = myAsg().find((x) => x.id === fd.get("asgId"));
+    if (!a) throw new Error("Selecciona una asignatura y sección asignada.");
+    const editId = form.dataset.id || "";
+    const existing = editId ? S.evaluations.find((x) => x.id === editId) : null;
+    const evalId = editId || data.newId();
+    const payload = {
+      title: String(fd.get("title") || "").trim(),
+      description: String(fd.get("description") || "").trim(),
+      evalType: String(fd.get("evalType") || "Examen"),
+      categoryKey: mapCategoryToWeightKey(fd.get("evalType")),
+      courseId: a.courseId,
+      courseName: a.courseName,
+      sectionId: a.sectionId,
+      period: String(fd.get("period") || activePeriod()),
+      publishDate: String(fd.get("publishDate") || peruToday()),
+      dueDate: String(fd.get("dueDate") || ""),
+      maxScore: Number(fd.get("maxScore") || 20),
+      weight: Number(fd.get("weight") || 0),
+      status: String(fd.get("status") || "publicada"),
+      teacherEmail: myEmail(),
+      teacherName: S.user.name,
+    };
+    const chk = validateEvaluation(payload, { actorRole: S.role, actorEmail: myEmail(), assignments: S.assignments, staff: S.staff });
+    if (!chk.ok) throw new Error(chk.error);
+
+    const files = fd.getAll("files").filter((f) => f && f.size > 0);
+    const uploaded = [];
+    for (const f of files) {
+      uploaded.push(await data.uploadAcademicFile(f, { kind: "evaluaciones", taskId: evalId }));
+    }
+    const attachments = [...(existing?.attachments || []), ...uploaded];
+    await data.set("evaluations", evalId, {
+      ...payload,
+      attachments,
+      ...(existing ? { updatedAt: data.stamp() } : { createdAt: data.stamp(), updatedAt: data.stamp() }),
+    });
+    await logAudit(existing ? "EDIT_EVALUATION" : "CREATE_EVALUATION", `${payload.title} (${a.courseName} · ${a.sectionId})`);
+    closeModal();
+    toast(existing ? "Evaluación actualizada" : "Evaluación creada", "ok");
+  },
   newTask: async (fd) => {
     const a = myAsg().find((x) => x.id === fd.get("asgId"));
     if (!a) throw new Error("Selecciona uno de tus cursos.");
-    await data.set("tasks", data.newId(), {
-      courseId: a.courseId, courseName: a.courseName, sectionId: a.sectionId, title: fd.get("title"), instructions: fd.get("instructions"),
-      dueDate: fd.get("dueDate"), maxScore: 20, createdBy: myEmail(), createdAt: data.stamp(),
+    const taskId = data.newId();
+    const dueDateTime = String(fd.get("dueDateTime") || "");
+    const dueDate = dueDateTime ? dueDateTime.slice(0, 10) : String(fd.get("dueDate") || "");
+    const files = fd.getAll("files").filter((f) => f && f.size > 0);
+    const attachments = [];
+    for (const f of files) {
+      attachments.push(await data.uploadAcademicFile(f, { kind: "materiales", taskId }));
+    }
+    await data.set("tasks", taskId, {
+      courseId: a.courseId,
+      courseName: a.courseName,
+      sectionId: a.sectionId,
+      period: String(fd.get("period") || activePeriod()),
+      evalType: String(fd.get("evalType") || "Tarea"),
+      title: String(fd.get("title") || "").trim(),
+      instructions: String(fd.get("instructions") || "").trim(),
+      dueDate,
+      dueDateTime,
+      allowResubmit: fd.get("allowResubmit") === "on",
+      attachments,
+      maxScore: 20,
+      createdBy: myEmail(),
+      teacherName: S.user.name,
+      createdAt: data.stamp(),
     });
-    closeModal(); toast("Tarea creada", "ok");
+    await logAudit("CREATE_TASK", `${fd.get("title")} (${a.sectionId})`);
+    closeModal(); toast("Tarea publicada con sus materiales", "ok");
+  },
+  saveDefaultWeights: async (fd) => {
+    const raw = {};
+    WEIGHT_KEYS.forEach(({ key }) => { raw[key] = fd.get(`w_${key}`); });
+    const chk = validateWeights(raw);
+    if (!chk.ok) throw new Error(chk.error);
+    const gradingModel = String(fd.get("gradingModel") || "weighted");
+    const emptyCategoryPolicy = String(fd.get("emptyCategoryPolicy") || "exclude");
+    await data.set("settings", "school", { defaultWeights: chk.weights, gradingModel, emptyCategoryPolicy });
+    await logAudit("SET_DEFAULT_WEIGHTS", `${gradingModel}/${emptyCategoryPolicy}: ${JSON.stringify(chk.weights)}`);
+    toast("Ponderaciones institucionales actualizadas", "ok");
+  },
+  saveCourseWeights: async (fd) => {
+    const sectionId = String(fd.get("sectionId") || "");
+    const courseId = String(fd.get("courseId") || "");
+    const asg = asgFor(sectionId, courseId);
+    if (!asg || lower(asg.teacherEmail) !== myEmail()) throw new Error("Solo puedes configurar ponderaciones en tus asignaturas asignadas.");
+    const raw = {};
+    WEIGHT_KEYS.forEach(({ key }) => { raw[key] = fd.get(`w_${key}`); });
+    const chk = validateWeights(raw);
+    if (!chk.ok) throw new Error(chk.error);
+    await data.set("gradingConfigs", `${sectionId}_${courseId}`, {
+      sectionId, courseId, weights: chk.weights, updatedBy: myEmail(), updatedAt: data.stamp(),
+    });
+    await logAudit("SET_COURSE_WEIGHTS", `${sectionId}_${courseId}: ${JSON.stringify(chk.weights)}`);
+    toast("Ponderaciones de la asignatura guardadas", "ok");
   },
   saveGrades: async (fd, form) => {
     const a = myAsg().find((x) => x.id === S.profAsg);
@@ -1887,7 +2386,8 @@ const F = {
     if (!jobs.length) throw new Error("Ingresa al menos una nota.");
     await Promise.all(jobs.map((j) => data.set("grades", j.id, {
       studentEmail: lower(j.st.email), studentName: j.st.name, sectionId: a.sectionId, courseId: a.courseId, courseName: a.courseName,
-      period, evalName, category: fd.get("category"), score: j.score, comment: j.comment, teacherEmail: myEmail(), teacherName: S.user.name,
+      period, evalName, category: fd.get("category"), categoryKey: mapCategoryToWeightKey(fd.get("category")),
+      score: j.score, comment: j.comment, teacherEmail: myEmail(), teacherName: S.user.name,
       createdAt: data.stamp(), updatedAt: data.stamp(), updatedBy: myEmail(),
     })));
     await logAudit("REGISTER_GRADES", `${a.courseName} (${a.sectionId}) · ${evalName}: ${jobs.length} nota(s)`);
@@ -1931,21 +2431,42 @@ const F = {
   gradeSub: async (fd, form) => {
     const sub = S.submissions.find((x) => x.id === form.dataset.id);
     if (!sub) throw new Error("No se encontró la entrega.");
-    const score = Number(fd.get("grade"));
-    if (Number.isNaN(score) || score < 0 || score > 20) throw new Error("La nota debe estar entre 0 y 20.");
     const task = S.tasks.find((t) => t.id === sub.taskId);
-    await data.set("submissions", sub.id, { grade: score, teacherComment: String(fd.get("teacherComment") || ""), status: "Calificada", gradedAt: data.stamp(), gradedBy: myEmail() });
-    // La nota de la tarea pasa a la libreta del alumno
-    if (task) {
+    const sectionId = sub.sectionId || task?.sectionId || "";
+    const courseId = sub.courseId || task?.courseId || "";
+    const status = String(fd.get("status") || "Calificado");
+    const allowCorrection = fd.get("allowCorrection") === "on" || status === "Requiere corrección";
+    const rawGrade = String(fd.get("grade") ?? "").trim();
+    let score = null;
+    if (status === "Calificado" || rawGrade !== "") {
+      const chk = validateGradeWrite({
+        actorRole: S.role, actorEmail: myEmail(), sectionId, courseId,
+        score: rawGrade, period: task?.period || activePeriod(), assignments: S.assignments, staff: S.staff,
+      });
+      if (!chk.ok) throw new Error(chk.error);
+      score = chk.score;
+    }
+    const comment = String(fd.get("teacherComment") || "").trim();
+    await data.set("submissions", sub.id, {
+      ...(score !== null ? { grade: score } : {}),
+      teacherComment: comment,
+      status,
+      allowCorrection,
+      gradedAt: data.stamp(),
+      gradedBy: myEmail(),
+    });
+    if (task && score !== null) {
       const gid = `tarea_${sub.id}`;
       const exists = S.grades.some((g) => g.id === gid);
       await data.set("grades", gid, {
         studentEmail: lower(sub.studentEmail), studentName: sub.studentName, sectionId: task.sectionId, courseId: task.courseId, courseName: task.courseName,
-        period: activePeriod(), evalName: `Tarea: ${task.title}`, category: "Tarea", score, comment: String(fd.get("teacherComment") || ""),
-        teacherEmail: myEmail(), teacherName: S.user.name, ...(exists ? {} : { createdAt: data.stamp() }),
+        period: task.period || activePeriod(), evalName: `Tarea: ${task.title}`, category: task.evalType || "Tarea",
+        categoryKey: mapCategoryToWeightKey(task.evalType || "Tarea"), score, comment,
+        teacherEmail: myEmail(), teacherName: S.user.name, ...(exists ? { updatedAt: data.stamp(), updatedBy: myEmail() } : { createdAt: data.stamp() }),
       });
     }
-    closeModal(); toast("Entrega calificada y registrada en la libreta", "ok");
+    await logAudit("REVIEW_SUBMISSION", `${sub.studentName} · ${sub.taskTitle}: ${status}${score !== null ? ` (${score}/20)` : ""}`);
+    closeModal(); toast(status === "Requiere corrección" ? "Corrección solicitada al alumno" : "Entrega calificada y registrada en la libreta", "ok");
   },
 
   /* --- alumno --- */
@@ -1953,22 +2474,42 @@ const F = {
     const t = S.tasks.find((x) => x.id === form.dataset.id);
     const stu = currentStudent();
     if (!t || !stu) throw new Error("No se encontró la tarea o tu matrícula.");
-    if (String(t.dueDate) < peruToday()) throw new Error("El plazo de entrega ya venció.");
-    const answer = String(fd.get("answer") || "");
-    const file = fd.get("file");
-    let fileUrl = "";
-    if (file && file.size > 0) fileUrl = await data.uploadFile(file, "submissions");
-    if (!answer.trim() && !fileUrl) throw new Error("Escribe una respuesta o adjunta un archivo.");
+    if (t.sectionId !== stu.sectionId) throw new Error("Esta tarea no pertenece a tu sección.");
     const prev = S.submissions.find((s) => s.taskId === t.id);
+    if (prev && prev.grade != null && !prev.allowCorrection && !t.allowResubmit) {
+      throw new Error("Esta entrega ya fue calificada y no admite reenvíos.");
+    }
+    const late = isTaskLate(t);
+    const answer = String(fd.get("answer") || "");
+    const files = fd.getAll("files").filter((f) => f && f.size > 0);
+    const uploaded = [];
+    for (const f of files) {
+      uploaded.push(await data.uploadAcademicFile(f, { kind: "entregas", taskId: t.id }));
+    }
+    const allFiles = [...(prev?.files || []), ...uploaded];
+    const primaryUrl = uploaded[0]?.url || prev?.fileUrl || "";
+    if (!answer.trim() && !allFiles.length && !primaryUrl) throw new Error("Escribe un comentario o adjunta al menos un archivo.");
+    const nextStatus = late ? "Entregado fuera de plazo" : "Entregado";
     if (prev) {
-      await data.set("submissions", prev.id, { answer, ...(fileUrl ? { fileUrl } : {}), updatedAt: data.stamp() });
+      await data.set("submissions", prev.id, {
+        answer,
+        files: allFiles,
+        ...(primaryUrl ? { fileUrl: primaryUrl } : {}),
+        status: nextStatus,
+        late,
+        submittedAt: Date.now(),
+        updatedAt: data.stamp(),
+      });
     } else {
       await data.set("submissions", `${t.id}_${lower(stu.email)}`, {
-        taskId: t.id, taskTitle: t.title, sectionId: t.sectionId, courseId: t.courseId, studentEmail: lower(stu.email), studentName: stu.name,
-        answer, fileUrl, status: "En revisión", createdAt: data.stamp(),
+        taskId: t.id, taskTitle: t.title, sectionId: t.sectionId, courseId: t.courseId,
+        period: t.period || activePeriod(),
+        studentEmail: lower(stu.email), studentName: stu.name,
+        answer, files: allFiles, fileUrl: primaryUrl,
+        status: nextStatus, late, submittedAt: Date.now(), createdAt: data.stamp(),
       });
     }
-    closeModal(); toast("Tarea entregada correctamente", "ok");
+    closeModal(); toast(late ? "Trabajo entregado (fuera de plazo)" : "Trabajo entregado correctamente", "ok");
   },
   reqTramite: async (fd, form) => {
     const stu = currentStudent();

@@ -79,6 +79,11 @@ service cloud.firestore {
     // ------------------------------------------------------------- validaciones
     function validScore(d) { return d.score is number && d.score >= 0 && d.score <= 20; }
     function validPeriod(p) { return p in ['B1', 'B2', 'B3', 'B4']; }
+    function validFileUrl(u) {
+      return u == ''
+        || u.matches('https://res\\.cloudinary\\.com/awzutojp/.*')
+        || u.matches('https://firebasestorage\\.googleapis\\.com/.*');
+    }
     // El registro apunta a un alumno: por correo (modelo nuevo) o, solo en compatibilidad, por studentUid.
     function studentRefOk(d) {
       return (strict()
@@ -203,6 +208,36 @@ service cloud.firestore {
         || teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''));
     }
 
+    // Evaluaciones creadas por docentes (borrador oculto para alumnos)
+    match /evaluations/{id} {
+      function validEval() {
+        let d = request.resource.data;
+        return d.title is string && d.title.size() > 0 && d.title.size() <= 160
+          && d.sectionId is string && d.courseId is string
+          && validPeriod(d.period)
+          && d.status in ['borrador', 'publicada', 'cerrada']
+          && d.maxScore is number && d.maxScore >= 1 && d.maxScore <= 100
+          && d.get('weight', 0) is number && d.get('weight', 0) >= 0 && d.get('weight', 0) <= 100;
+      }
+      allow read: if verified() && (isStaff() || resource.data.get('status', 'publicada') != 'borrador');
+      allow create: if validEval() && (isDirector()
+        || teaches(request.resource.data.get('sectionId', ''), request.resource.data.get('courseId', '')));
+      allow update: if validEval() && (isDirector()
+        || (teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''))
+            && request.resource.data.sectionId == resource.data.sectionId
+            && request.resource.data.courseId == resource.data.courseId));
+      allow delete: if isDirector()
+        || teaches(resource.data.get('sectionId', ''), resource.data.get('courseId', ''));
+    }
+
+    // Ponderaciones por asignatura/sección
+    match /gradingConfigs/{id} {
+      allow read: if verified();
+      allow create, update: if id == request.resource.data.get('sectionId', '') + '_' + request.resource.data.get('courseId', '')
+        && (isDirector() || teaches(request.resource.data.get('sectionId', ''), request.resource.data.get('courseId', '')));
+      allow delete: if isDirector();
+    }
+
     // Tareas
     match /tasks/{id} {
       allow read: if verified();
@@ -223,31 +258,31 @@ service cloud.firestore {
         return verified()
           && d.studentEmail == me()
           && d.taskId is string && exists(taskPath(d.taskId))
-          && d.status == 'En revisión'
+          && d.status in ['En revisión', 'Entregado', 'Entregado fuera de plazo']
           && d.keys().hasOnly(['taskId', 'taskTitle', 'studentEmail', 'studentUid', 'studentName',
-                               'answer', 'fileUrl', 'filePath', 'status', 'createdAt', 'updatedAt', 'sectionId', 'courseId'])
+                               'answer', 'fileUrl', 'filePath', 'files', 'status', 'late', 'period',
+                               'submittedAt', 'createdAt', 'updatedAt', 'sectionId', 'courseId'])
           && d.createdAt == request.time
           && d.get('answer', '') is string && d.get('answer', '').size() <= 5000
-          && (d.get('fileUrl', '') == ''
-              || d.fileUrl.matches('https://firebasestorage\\.googleapis\\.com/.*'))
+          && validFileUrl(d.get('fileUrl', ''))
           && (!strict() || id == d.taskId + '_' + d.studentEmail);
       }
-      // Reenvío del alumno solo mientras no esté calificada.
+      // Reenvío del alumno mientras no esté calificada o si el profesor autorizó corrección.
       function studentResubmit() {
         return verified()
           && resource.data.studentEmail == me()
-          && resource.data.get('grade', null) == null
+          && (resource.data.get('grade', null) == null || resource.data.get('allowCorrection', false) == true)
           && request.resource.data.diff(resource.data).affectedKeys()
-               .hasOnly(['answer', 'fileUrl', 'filePath', 'updatedAt'])
-          && (request.resource.data.get('fileUrl', '') == ''
-              || request.resource.data.fileUrl.matches('https://firebasestorage\\.googleapis\\.com/.*'));
+               .hasOnly(['answer', 'fileUrl', 'filePath', 'files', 'status', 'late', 'submittedAt', 'updatedAt'])
+          && validFileUrl(request.resource.data.get('fileUrl', ''));
       }
       function teacherGrading() {
         let d = request.resource.data;
         return teacherOfTask(resource.data.taskId)
           && d.diff(resource.data).affectedKeys()
-               .hasOnly(['grade', 'teacherComment', 'status', 'gradedAt', 'gradedBy'])
-          && (!('grade' in d) || (d.grade is number && d.grade >= 0 && d.grade <= 20));
+               .hasOnly(['grade', 'teacherComment', 'status', 'allowCorrection', 'gradedAt', 'gradedBy'])
+          && d.get('status', 'Calificado') in ['En revisión', 'Calificado', 'Calificada', 'Requiere corrección']
+          && (!('grade' in d) || d.grade == null || (d.grade is number && d.grade >= 0 && d.grade <= 20));
       }
       allow read: if verified() && (isStaff() || ownsRecord());
       allow create: if studentCreate();
