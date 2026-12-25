@@ -375,9 +375,15 @@ function startWatchers(role, u) {
       const loaded = [];
       for (const se of emails) {
         try {
-          const st = await data.get("students", se);
+          let st = await data.get("students", se).catch(() => null);
+          if (!st) {
+            const matches = await data.list("students", ["email", se]);
+            st = matches[0] || null;
+          }
           if (st) loaded.push(st);
-        } catch { /* sin acceso */ }
+        } catch (err) {
+          onWatchErr("students")(err);
+        }
       }
       S.students = loaded;
       if (!loaded.some((x) => lower(x.email) === lower(S.selectedChildEmail))) {
