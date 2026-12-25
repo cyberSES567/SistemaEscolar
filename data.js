@@ -7,6 +7,7 @@ export const isDevMode = () => {
   const params = new URLSearchParams(location.search);
   if (params.get("env") === "dev") return true;
   if (params.get("env") === "prod") return false;
+  if (location.hostname === "localhost" || location.hostname === "127.0.0.1" || location.protocol === "file:") return true;
   return CONFIG.env === "development";
 };
 
@@ -78,7 +79,8 @@ export function buildSeedData() {
         gradeName: g.name,
         section: sec,
         room: `Aula ${g.id}0${sec.charCodeAt(0) - 64}`,
-        tutorEmail: "",
+        tutorEmail: `${g.id}${sec}` === "3A" ? "matematicas@colegio.edu.pe" : "",
+        tutorName: `${g.id}${sec}` === "3A" ? "Prof. Carlos Mendoza" : "",
       });
     });
   });
@@ -112,6 +114,44 @@ export function buildSeedData() {
     });
   });
 
+  const parents = [
+    {
+      id: "apoderado@gmail.com",
+      email: "apoderado@gmail.com",
+      name: "María Rojas",
+      phone: "987654321",
+      relationship: "Madre",
+      studentEmails: ["alumno@colegio.edu.pe"],
+      active: true,
+      createdAt: Date.now(),
+    },
+  ];
+
+  const announcements = [
+    {
+      id: "ann-bienvenida",
+      title: "Inicio del Año Escolar 2027",
+      body: "Bienvenidos al Portal Colegio. Revisen sus horarios y comunicados institucionales.",
+      type: "Comunicado",
+      audience: "todos",
+      eventDate: "2027-03-01",
+      author: "Dirección",
+      date: "2027-03-01",
+      createdAt: Date.now(),
+    },
+    {
+      id: "ann-reunion",
+      title: "Reunión General de Apoderados",
+      body: "Se convoca a todos los padres y apoderados a la reunión informativa de inicio de bimestre.",
+      type: "Evento",
+      audience: "alumnos_apoderados",
+      eventDate: "2027-03-10",
+      author: "Dirección",
+      date: "2027-03-02",
+      createdAt: Date.now() - 1000,
+    },
+  ];
+
   const settings = [
     {
       id: "school",
@@ -126,13 +166,13 @@ export function buildSeedData() {
     },
   ];
 
-  return { sections, staff, students, courses, assignments, evaluations: [], gradingConfigs: [], modules: [], tasks: [], submissions: [], grades: [], attendance: [], conduct: [], announcements: [], schedules: [], tramites: [], auditLogs: [], settings };
+  return { sections, staff, students, parents, courses, assignments, evaluations: [], gradingConfigs: [], modules: [], tasks: [], submissions: [], grades: [], attendance: [], conduct: [], announcements, schedules: [], tramites: [], auditLogs: [], settings };
 }
 
 // ==========================================
 // IMPLEMENTACIÓN DESARROLLO (SOLO ?env=dev)
 // ==========================================
-const SEED_FLAG = "portal_dev_seeded_v2";
+const SEED_FLAG = "portal_dev_seeded_v3";
 const devImpl = {
   _listeners: {},
   _docListeners: {},
@@ -160,18 +200,23 @@ const devImpl = {
   },
   async loginDemo(role = "alumno") {
     const map = {
-      alumno: { uid: "demo-alumno", email: "alumno@colegio.edu.pe", name: "Mateo Silva Rojas", verified: true, demoRole: "alumno" },
-      profesor: { uid: "demo-profesor", email: "matematicas@colegio.edu.pe", name: "Prof. Carlos Mendoza", verified: true, demoRole: "profesor" },
+      alumno: { uid: "demo-alumno", email: "alumno@colegio.edu.pe", name: "Mateo Silva Rojas", verified: true, demoRole: "alumno", google: true },
+      apoderado: { uid: "demo-apoderado", email: "apoderado@gmail.com", name: "María Rojas (Apoderado)", verified: true, demoRole: "apoderado", google: true },
+      profesor: { uid: "demo-profesor", email: "matematicas@colegio.edu.pe", name: "Prof. Carlos Mendoza", verified: true, demoRole: "profesor", google: true },
       director: { uid: "demo-director", email: CONFIG.ownerEmail, name: "Dr. Ricardo Palma (Director)", verified: true, demoRole: "director", google: true },
-      secretaria: { uid: "demo-secretaria", email: "secretaria@colegio.edu.pe", name: "Lic. Carmen Soto (Secretaría)", verified: true, demoRole: "secretaria" },
+      secretaria: { uid: "demo-secretaria", email: "secretaria@colegio.edu.pe", name: "Lic. Carmen Soto (Secretaría)", verified: true, demoRole: "secretaria", google: true },
     };
     this._setUser(map[role] || map.alumno);
   },
+  async loginGoogleSim(email) {
+    const clean = String(email || "").trim().toLowerCase();
+    this._setUser({ uid: "google-" + clean, email: clean, name: clean.split("@")[0], verified: true, google: true });
+  },
   async login() { await this.loginDemo("director"); },
   async logout() { this._setUser(null); },
-  async loginEmail(email) { this._setUser({ uid: "dev-" + email, email, name: email.split("@")[0], verified: true }); },
-  async register(email, pass, name) { this._setUser({ uid: "dev-" + email, email, name: name || email, verified: true }); },
-  async resetPassword() { return true; },
+  async loginEmail() { throw new Error("El ingreso con contraseña ha sido deshabilitado por seguridad. Usa Google."); },
+  async register() { throw new Error("El registro público está deshabilitado. Solicita acceso a Dirección."); },
+  async resetPassword() { throw new Error("El acceso es únicamente con Google."); },
   async refreshUser() { return this._user; },
   async resendVerification() { return true; },
   async claims() { return this._user ? { email: this._user.email, verified: true, provider: this._user.google ? "google.com" : "password" } : null; },
@@ -219,6 +264,9 @@ const devImpl = {
     const doc = this._getStore(col).find((r) => r.id === id);
     setTimeout(() => cb(doc || null), 0);
     return () => { this._docListeners[docKey] = this._docListeners[docKey].filter((f) => f !== cb); };
+  },
+  async get(col, id) {
+    return this._getStore(col).find((r) => r.id === id) || null;
   },
   async list(col, where) { return this._query(this._getStore(col), where, null); },
   async set(col, id, payload) {
@@ -363,6 +411,10 @@ if (isCloud) {
         if (onErr) onErr(err);
       });
     },
+    async get(col, id) {
+      const snap = await fs.getDoc(fs.doc(db, col, id));
+      return snap.exists() ? { ...readDoc(snap), id: snap.id } : null;
+    },
     async list(col, where) {
       let q = fs.collection(db, col);
       if (where) q = fs.query(q, fs.where(where[0], "==", where[1]));
@@ -492,6 +544,10 @@ export const data = {
   resetDevData: () => devImpl.resetDevData(),
   onAuth: (cb) => activeImpl.onAuth(cb),
   login: () => activeImpl.login(),
+  loginGoogleSim: (email) => {
+    if (isCloud) throw new Error("Simulación solo disponible en modo local");
+    return devImpl.loginGoogleSim(email);
+  },
   loginDemo: (role) => {
     if (isCloud) throw new Error("El modo demo solo está disponible en ?env=dev");
     return devImpl.loginDemo(role);
@@ -505,6 +561,7 @@ export const data = {
   claims: () => activeImpl.claims(),
   watch: (c, cb, w, onErr, opts) => activeImpl.watch(c, cb, w, onErr, opts),
   watchDoc: (c, id, cb, onErr) => activeImpl.watchDoc(c, id, cb, onErr),
+  get: (c, id) => activeImpl.get(c, id),
   list: (c, w) => activeImpl.list(c, w),
   set: (c, id, d) => activeImpl.set(c, id, d),
   batchSet: (ops) => activeImpl.batchSet(ops),

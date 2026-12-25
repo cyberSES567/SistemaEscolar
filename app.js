@@ -93,7 +93,7 @@ const progress = (value, max) => {
 
 /* ====================== estado ====================== */
 const EMPTY = () => ({
-  sections: [], staff: [], students: [], courses: [], assignments: [], evaluations: [], gradingConfigs: [],
+  sections: [], staff: [], students: [], parents: [], courses: [], assignments: [], evaluations: [], gradingConfigs: [],
   modules: [], tasks: [], submissions: [], grades: [], attendance: [], conduct: [], announcements: [], schedules: [],
   tramites: [], auditLogs: [],
 });
@@ -116,6 +116,8 @@ const S = {
   periodFilter: null,
   selectedCourse: "",
   selectedSection: "",
+  selectedChildEmail: "",
+  annFilter: "all",
   profAsg: "",
   profPeriod: "",
   profEvalType: "all",
@@ -135,8 +137,8 @@ const S = {
 
 function resetState() {
   Object.assign(S, EMPTY(), {
-    role: null, tab: null, periodFilter: null, selectedCourse: "", selectedSection: "", profAsg: "", profPeriod: "",
-    profEvalType: "all", alumnoActFilter: "all",
+    role: null, tab: null, periodFilter: null, selectedCourse: "", selectedSection: "", selectedChildEmail: "", annFilter: "all",
+    profAsg: "", profPeriod: "", profEvalType: "all", alumnoActFilter: "all",
     asgView: "section", asgSection: "", asgTeacher: "", studFilter: "", schedSection: "", schedTeacher: "", draft: null, busy: false, errCols: [], diag: null,
     schoolSettings: {
       tramitesEnabled: false, strictMode: false, academicYear: CONFIG.academicYear, activePeriod: "B1",
@@ -145,6 +147,50 @@ function resetState() {
     },
   });
 }
+
+/* ====================== ciberseguridad (rate-limit, inactividad, sanitización) ====================== */
+let lastAuthError = "";
+const MAX_AUTH_FAILS = 5;
+const AUTH_LOCK_MS = 60 * 1000;
+const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+function checkAuthLock() {
+  const until = Number(sessionStorage.getItem("auth_lock_until") || 0);
+  if (until > Date.now()) return Math.ceil((until - Date.now()) / 1000);
+  if (until) sessionStorage.removeItem("auth_lock_until");
+  return 0;
+}
+function recordAuthFail() {
+  const count = Number(sessionStorage.getItem("auth_fail_count") || 0) + 1;
+  sessionStorage.setItem("auth_fail_count", String(count));
+  if (count >= MAX_AUTH_FAILS) {
+    sessionStorage.setItem("auth_lock_until", String(Date.now() + AUTH_LOCK_MS));
+    sessionStorage.setItem("auth_fail_count", "0");
+  }
+}
+function clearAuthFail() {
+  sessionStorage.removeItem("auth_fail_count");
+  sessionStorage.removeItem("auth_lock_until");
+}
+
+let idleTimer = null;
+let lastActivityPing = 0;
+function resetIdleTimer() {
+  if (!S.user) return;
+  const now = Date.now();
+  if (now - lastActivityPing < 5000) return;
+  lastActivityPing = now;
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (S.user) {
+      data.logout();
+      toast("Sesión cerrada automáticamente por inactividad (30 min).", "bad");
+    }
+  }, IDLE_TIMEOUT_MS);
+}
+["click", "keydown", "mousemove", "scroll", "touchstart"].forEach((ev) => {
+  window.addEventListener(ev, resetIdleTimer, { passive: true });
+});
 
 const myEmail = () => lower(S.user?.email);
 const isOwnerUser = () => myEmail() === lower(CONFIG.ownerEmail);
@@ -205,13 +251,14 @@ function resetForm(form) {
 
 /* ====================== navegación ====================== */
 const NAV = {
-  alumno: [["inicio", "Inicio"], ["aula", "Aula Virtual"], ["actividades", "Mis actividades"], ["horario", "Horario"], ["notas", "Mis calificaciones"], ["tramites", "Trámites"]],
+  alumno: [["inicio", "Inicio"], ["aula", "Aula Virtual"], ["actividades", "Mis actividades"], ["horario", "Horario"], ["notas", "Mis calificaciones"], ["comunicados", "Notificaciones"], ["tramites", "Trámites"]],
+  apoderado: [["inicio", "Resumen"], ["notas", "Notas"], ["asistencia", "Asistencia"], ["tareas", "Tareas"], ["horario", "Horario y Tutor"], ["comunicados", "Notificaciones"]],
   profesor: [["inicio", "Inicio"], ["alumnos", "Mis Alumnos"], ["evaluaciones", "Evaluaciones"], ["cursos", "Módulos"], ["tareas", "Tareas"], ["notas", "Notas"], ["asistencia", "Asistencia"], ["horario", "Horario"], ["reportes", "Reportes"]],
-  director: [["inicio", "Dashboard"], ["colegio", "Colegio"], ["docentes", "Docentes"], ["asignaciones", "Asignaciones"], ["alumnos", "Alumnos"], ["horarios", "Horarios"], ["academico", "Evaluaciones"], ["ajustes", "Ajustes"], ["auditoria", "Auditoría"]],
-  secretaria: [["inicio", "Inicio"], ["alumnos", "Matrículas"], ["conducta", "Conducta"], ["tramites", "Trámites"], ["comunicados", "Comunicados"]],
+  director: [["inicio", "Dashboard"], ["colegio", "Colegio"], ["docentes", "Docentes"], ["asignaciones", "Asignaciones"], ["alumnos", "Alumnos"], ["apoderados", "Apoderados"], ["horarios", "Horarios"], ["comunicados", "Notificaciones"], ["academico", "Evaluaciones"], ["ajustes", "Ajustes"], ["auditoria", "Auditoría"]],
+  secretaria: [["inicio", "Inicio"], ["alumnos", "Matrículas"], ["apoderados", "Apoderados"], ["conducta", "Conducta"], ["tramites", "Trámites"], ["comunicados", "Notificaciones"]],
 };
 
-const ROLE_LABEL = { alumno: "Alumno", profesor: "Profesor", director: "Director", secretaria: "Secretaría" };
+const ROLE_LABEL = { alumno: "Alumno", apoderado: "Apoderado", profesor: "Profesor", director: "Director", secretaria: "Secretaría" };
 
 /* ====================== observadores de datos ====================== */
 let unsubs = [];
@@ -254,6 +301,7 @@ function stopRoleWatch() { if (roleUnsub) { roleUnsub(); roleUnsub = null; } }
 function rescope() {
   let key = "";
   if (S.role === "alumno") { const st = currentStudent(); key = st ? `a:${st.sectionId}` : "a:"; }
+  else if (S.role === "apoderado") { const st = currentChild(); key = st ? `ap:${st.email}:${st.sectionId}` : "ap:"; }
   else if (S.role === "profesor") key = `p:${S.selectedSection || ""}`;
   else return;
   if (key === scopeKey) return;
@@ -265,6 +313,17 @@ function rescope() {
     const st = currentStudent();
     if (!st) return;
     add("modules", "modules", ["sectionId", st.sectionId]);
+    add("tasks", "tasks", ["sectionId", st.sectionId]);
+    add("evaluations", "evaluations", ["sectionId", st.sectionId]);
+    scopeUnsubs.push(data.watchDoc("schedules", st.sectionId, (doc) => { S.schedules = doc ? [doc] : []; scheduleRender(); }, onWatchErr("schedules")));
+  } else if (S.role === "apoderado") {
+    const st = currentChild();
+    if (!st) return;
+    const em = lower(st.email);
+    add("grades", "grades", ["studentEmail", em]);
+    add("attendance", "attendance", ["studentEmail", em]);
+    add("submissions", "submissions", ["studentEmail", em]);
+    add("conduct", "conduct", ["studentEmail", em]);
     add("tasks", "tasks", ["sectionId", st.sectionId]);
     add("evaluations", "evaluations", ["sectionId", st.sectionId]);
     scopeUnsubs.push(data.watchDoc("schedules", st.sectionId, (doc) => { S.schedules = doc ? [doc] : []; scheduleRender(); }, onWatchErr("schedules")));
@@ -309,6 +368,24 @@ function startWatchers(role, u) {
     w("attendance", "attendance", ["studentEmail", email]);
     w("conduct", "conduct", ["studentEmail", email]);
     w("tramites", "tramites", ["studentEmail", email]);
+  } else if (role === "apoderado") {
+    unsubs.push(data.watchDoc("parents", email || "_", async (parDoc) => {
+      S.parents = parDoc ? [parDoc] : [];
+      const emails = Array.isArray(parDoc?.studentEmails) ? parDoc.studentEmails.map(lower).filter(Boolean) : [];
+      const loaded = [];
+      for (const se of emails) {
+        try {
+          const st = await data.get("students", se);
+          if (st) loaded.push(st);
+        } catch { /* sin acceso */ }
+      }
+      S.students = loaded;
+      if (!loaded.some((x) => lower(x.email) === lower(S.selectedChildEmail))) {
+        S.selectedChildEmail = lower(loaded[0]?.email || "");
+      }
+      rescope();
+      scheduleRender();
+    }, onWatchErr("parents")));
   } else if (role === "profesor") {
     w("modules", "modules");
     w("tasks", "tasks");
@@ -316,11 +393,13 @@ function startWatchers(role, u) {
     unsubs.push(data.watch("schedules", (rows) => { S.schedules = rows; scheduleRender(); }, null, onWatchErr("schedules")));
   } else if (role === "secretaria") {
     w("students", "students");
+    w("parents", "parents");
     w("conduct", "conduct");
     w("tramites", "tramites");
   } else if (role === "director") {
     w("staff", "staff");
     w("students", "students");
+    w("parents", "parents");
     w("evaluations", "evaluations");
     w("tasks", "tasks");
     w("submissions", "submissions");
@@ -339,47 +418,95 @@ function enterRole(role, u) {
   startWatchers(role, u);
 }
 
-function handleUser(u) {
+async function rejectUnauthorizedUser(msg) {
+  recordAuthFail();
+  lastAuthError = msg;
+  toast("Cuenta no existe", "bad");
+  await data.logout();
+}
+
+async function handleUser(u) {
   stopRoleWatch();
   stopWatchers();
   resetState();
   S.user = u;
   if (!u) { S.loading = false; scheduleRender(); return; }
-  if (!u.verified) { S.loading = false; scheduleRender(); return; }
+  if (!u.verified) {
+    await rejectUnauthorizedUser("Tu correo no está verificado.");
+    return;
+  }
 
   S.loading = true;
   scheduleRender();
+  resetIdleTimer();
 
   if (isDevMode() && u.demoRole) {
+    lastAuthError = "";
+    clearAuthFail();
     enterRole(u.demoRole, u);
     S.loading = false;
     scheduleRender();
     return;
   }
 
+  if (!u.google && !isDevMode()) {
+    await rejectUnauthorizedUser("Solo se permite el ingreso con cuenta Google autorizada.");
+    return;
+  }
+
   const email = lower(u.email);
   if (email === lower(CONFIG.ownerEmail)) {
-    if (!u.google && !isDevMode()) {
-      toast("La cuenta de propietario debe ingresar con Google.", "bad");
-      data.logout();
-      return;
-    }
+    lastAuthError = "";
+    clearAuthFail();
     enterRole("director", u);
     S.loading = false;
     scheduleRender();
     return;
   }
 
-  roleUnsub = data.watchDoc("staff", email || "_", (doc) => {
-    const role = doc && doc.active !== false && NAV[doc.role] ? doc.role : "alumno";
-    S.loading = false;
-    if (S.role !== role) { S.role = null; enterRole(role, u); }
-    scheduleRender();
-  }, () => {
-    S.loading = false;
-    if (S.role !== "alumno") { S.role = null; enterRole("alumno", u); }
-    scheduleRender();
-  });
+  try {
+    const [staffDoc, stuDoc, parDoc] = await Promise.all([
+      data.get("staff", email).catch(() => null),
+      data.get("students", email).catch(() => null),
+      data.get("parents", email).catch(() => null),
+    ]);
+
+    if (staffDoc && staffDoc.active !== false && NAV[staffDoc.role]) {
+      lastAuthError = "";
+      clearAuthFail();
+      enterRole(staffDoc.role, u);
+      S.loading = false;
+      scheduleRender();
+      return;
+    }
+
+    let validStudent = stuDoc && stuDoc.active !== false ? stuDoc : null;
+    if (!validStudent) {
+      const stuList = await data.list("students", ["email", email]).catch(() => []);
+      validStudent = stuList.find((x) => x.active !== false) || null;
+    }
+    if (validStudent) {
+      lastAuthError = "";
+      clearAuthFail();
+      enterRole("alumno", u);
+      S.loading = false;
+      scheduleRender();
+      return;
+    }
+
+    if (parDoc && parDoc.active !== false) {
+      lastAuthError = "";
+      clearAuthFail();
+      enterRole("apoderado", u);
+      S.loading = false;
+      scheduleRender();
+      return;
+    }
+
+    await rejectUnauthorizedUser(`Cuenta no existe (${email}). Solicita a Dirección que registre tu correo en la base de datos del colegio.`);
+  } catch (err) {
+    await rejectUnauthorizedUser("No se pudo verificar tu cuenta en la base de datos del colegio.");
+  }
 }
 data.onAuth(handleUser);
 
@@ -417,6 +544,10 @@ const requiredAssignments = () => getSections().length * getCourses().filter((c)
 
 function currentStudent() {
   return S.students.find((s) => lower(s.email) === myEmail()) || null;
+}
+function currentChild() {
+  if (!S.students.length) return null;
+  return S.students.find((s) => lower(s.email) === lower(S.selectedChildEmail)) || S.students[0];
 }
 function sectionSchedule(id) { return S.schedules.find((s) => s.id === id) || null; }
 const myAsg = () => S.assignments.filter((a) => lower(a.teacherEmail) === myEmail()).sort((a, b) => sectionSort({ id: a.sectionId }, { id: b.sectionId }) || String(a.courseName).localeCompare(String(b.courseName), "es"));
@@ -517,20 +648,22 @@ function renderSchedCell(e, mode, editable) {
 /* ====================== vistas comunes ====================== */
 function loginView() {
   const dev = isDevMode();
+  const lockSec = checkAuthLock();
   return `<header class="top">
     <div class="brand">Portal Colegio<small>${esc(CONFIG.schoolName)} · ${CONFIG.academicYear}</small></div>
     <div class="sp"></div>
-    ${dev ? `<span class="chip warn">Modo Desarrollo</span>` : ""}
+    ${dev ? `<span class="chip warn">Modo Local</span>` : ""}
   </header>
   <section class="hero">
     <span class="pill">Portal Académico · Secundaria</span>
     <h1>Gestión Educativa Integral para Secundaria.</h1>
     <p>Accede a tus clases, horarios, calificaciones y comunicados institucionales desde un solo lugar.</p>
     ${dev ? `
-      <div class="card" style="max-width:680px;margin:0 auto 22px;text-align:left">
-        <h3 style="margin-bottom:8px">Acceso rápido de desarrollo (?env=dev)</h3>
+      <div class="card" style="max-width:740px;margin:0 auto 22px;text-align:left">
+        <h3 style="margin-bottom:8px">Acceso rápido de prueba (Modo Local)</h3>
         <div class="row">
           <button class="btn" data-act="demo" data-role="alumno">🎓 Alumno</button>
+          <button class="btn ghost" data-act="demo" data-role="apoderado">👨‍👩‍👧 Apoderado</button>
           <button class="btn ghost" data-act="demo" data-role="profesor">👨‍🏫 Profesor</button>
           <button class="btn ghost" data-act="demo" data-role="director">🏛️ Director</button>
           <button class="btn ghost" data-act="demo" data-role="secretaria">🗂️ Secretaría</button>
@@ -538,16 +671,10 @@ function loginView() {
       </div>` : ""}
     <div class="card" style="max-width:440px;margin:0 auto;text-align:left">
       <h3 style="margin-bottom:10px">Iniciar sesión</h3>
-      ${isCloud ? `<button class="btn big gbtn full" data-act="login" style="margin-bottom:12px"><i>G</i> Continuar con Google</button>` : ""}
-      <form data-form="emailAuth">
-        <label class="lbl">Correo institucional<input name="email" type="email" required placeholder="usuario@colegio.edu.pe"></label>
-        <label class="lbl">Contraseña<input name="password" type="password" required minlength="6" placeholder="Mínimo 6 caracteres"></label>
-        <div class="row" style="margin-top:10px">
-          <button class="btn full" type="submit" value="login">Iniciar sesión</button>
-          <button class="btn ghost full" type="submit" value="register">Registrarme</button>
-        </div>
-      </form>
-      <button class="btn ghost full sm" type="button" data-act="resetPass" style="margin-top:10px">¿Olvidaste tu contraseña?</button>
+      ${lastAuthError ? `<div class="alert" style="border-left-color:var(--bad);background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.4)"><b>Acceso denegado</b><p class="muted" style="margin-top:4px;color:#fecaca">${esc(lastAuthError)}</p></div>` : ""}
+      ${lockSec > 0 ? `<div class="alert"><b>Protección activa:</b> demasiados intentos fallidos. Espera ${lockSec}s para volver a intentar.</div>` : ""}
+      <button class="btn big gbtn full" data-act="${dev ? "openGoogleSim" : "login"}" ${lockSec > 0 ? "disabled" : ""} style="margin-bottom:10px"><i>G</i> Continuar con Google</button>
+      <p class="muted" style="font-size:.8rem;text-align:center">Solo pueden ingresar cuentas Gmail previamente registradas por Dirección (alumnos, apoderados, docentes y personal).</p>
     </div>
   </section>`;
 }
@@ -624,11 +751,69 @@ function subStatusChip(status) {
   return `<span class="chip ${map[status] || ""}">${esc(status)}</span>`;
 }
 
+function annTypeChip(type) {
+  const map = { Evento: "blue", Urgente: "bad", Notificación: "warn", Comunicado: "ok" };
+  return `<span class="chip ${map[type] || "ok"}">${esc(type || "Comunicado")}</span>`;
+}
+
+function visibleAnnouncements(audienceRole) {
+  const list = [...S.announcements].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || String(b.date || "").localeCompare(String(a.date || "")));
+  return list.filter((a) => {
+    const aud = a.audience || "todos";
+    if (aud === "todos") return true;
+    if (audienceRole === "alumno" || audienceRole === "apoderado") return aud === "alumnos_apoderados";
+    if (audienceRole === "profesor") return aud === "docentes";
+    return true;
+  });
+}
+
+function renderAnnouncementsFeed(audienceRole, { allowDelete = false } = {}) {
+  const f = S.annFilter || "all";
+  const all = visibleAnnouncements(audienceRole);
+  const rows = f === "all" ? all : all.filter((a) => (a.type || "Comunicado") === f);
+  return `
+    <div class="row" style="align-items:center;margin-bottom:12px">
+      <h2>Notificaciones y Eventos Institucionales</h2>
+      <select data-change="annFilter" style="max-width:200px">
+        <option value="all" ${f === "all" ? "selected" : ""}>Todos (${all.length})</option>
+        <option value="Evento" ${f === "Evento" ? "selected" : ""}>📅 Eventos</option>
+        <option value="Notificación" ${f === "Notificación" ? "selected" : ""}>🔔 Notificaciones</option>
+        <option value="Comunicado" ${f === "Comunicado" ? "selected" : ""}>📢 Comunicados</option>
+        <option value="Urgente" ${f === "Urgente" ? "selected" : ""}>🚨 Urgentes</option>
+      </select>
+    </div>
+    <div class="stack">
+      ${rows.map((a) => `<div class="card">
+        <div class="row" style="align-items:center">
+          <div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+              ${annTypeChip(a.type)}
+              ${a.eventDate ? `<span class="chip">📅 Fecha evento: ${esc(a.eventDate)}</span>` : ""}
+              ${allowDelete && a.audience && a.audience !== "todos" ? `<span class="chip">${esc(a.audience === "alumnos_apoderados" ? "Alumnos y Apoderados" : "Docentes")}</span>` : ""}
+            </div>
+            <b>${esc(a.title)}</b>
+            <p class="muted" style="margin:6px 0">${esc(a.body)}</p>
+            <span class="muted" style="font-size:.75rem">${esc(a.author || "Dirección")} · Publicado ${esc(a.date || "")}</span>
+          </div>
+          ${allowDelete ? `<div style="text-align:right;flex:0 0 auto"><button class="btn sm bad" data-act="delAnn" data-id="${esc(a.id)}">Eliminar</button></div>` : ""}
+        </div>
+      </div>`).join("") || `<div class="empty">No hay notificaciones o eventos publicados en esta categoría.</div>`}
+    </div>`;
+}
+
 /* ====================== PANEL DEL ALUMNO ====================== */
 function alumnoView() {
   const stu = currentStudent();
   if (!stu) return noEnroll();
-  return ({ inicio: alumnoInicio, aula: alumnoAula, actividades: alumnoActividades, horario: alumnoHorario, notas: alumnoNotas, tramites: alumnoTramites }[S.tab] || alumnoInicio)(stu);
+  return ({
+    inicio: alumnoInicio,
+    aula: alumnoAula,
+    actividades: alumnoActividades,
+    horario: alumnoHorario,
+    notas: alumnoNotas,
+    comunicados: () => renderAnnouncementsFeed("alumno"),
+    tramites: alumnoTramites,
+  }[S.tab] || alumnoInicio)(stu);
 }
 
 function taskDueStr(t) {
@@ -762,9 +947,12 @@ function alumnoInicio(stu) {
         return `<tr><td><b>${esc(c.courseName)}</b></td><td>${esc(c.teacherName || "Por asignar")}</td><td>${asgHours(c)} h</td><td>${cAvg !== null ? `<span class="chip ${b.cls}">${cAvg} / 20</span>` : `<span class="muted">—</span>`}</td></tr>`;
       }).join(""))}
     </div>
-    <h3 class="sec">Anuncios institucionales</h3>
+    <h3 class="sec">Notificaciones y Eventos Institucionales</h3>
     <div class="stack" style="margin-bottom:16px">
-      ${S.announcements.map((a) => `<div class="card"><b>${esc(a.title)}</b><p class="muted" style="margin:4px 0">${esc(a.body)}</p><span class="muted" style="font-size:.75rem">${esc(a.author)} · ${esc(a.date)}</span></div>`).join("") || `<div class="empty">Sin anuncios recientes.</div>`}
+      ${visibleAnnouncements("alumno").slice(0, 5).map((a) => `<div class="card">
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px">${annTypeChip(a.type)} ${a.eventDate ? `<span class="chip">📅 ${esc(a.eventDate)}</span>` : ""}</div>
+        <b>${esc(a.title)}</b><p class="muted" style="margin:4px 0">${esc(a.body)}</p><span class="muted" style="font-size:.75rem">${esc(a.author || "Dirección")} · ${esc(a.date || "")}</span>
+      </div>`).join("") || `<div class="empty">Sin notificaciones recientes.</div>`}
     </div>
     <h3 class="sec">Últimas calificaciones (Escala 0–20)</h3>
     <div class="stack">
@@ -879,6 +1067,148 @@ function alumnoTramites() {
     </form>
   </div>
   <div class="stack">${S.tramites.map((t) => `<div class="card"><b>${esc(t.type)}</b> · <span class="chip">${esc(t.status)}</span><p class="muted">${esc(t.detail)}</p></div>`).join("") || `<div class="empty">Aún no tienes solicitudes.</div>`}</div>`;
+}
+
+/* ====================== PANEL DEL APODERADO ====================== */
+function apoderadoView() {
+  const par = S.parents[0];
+  if (!S.students.length) {
+    return `<h2>Portal del Apoderado</h2>
+      <div class="alert" style="margin-top:12px"><b>Aún no tienes alumnos asociados.</b>
+        <p class="muted" style="margin-top:4px">Tu cuenta (${esc(S.user.email)}) está registrada como apoderado${par?.name ? ` (${esc(par.name)})` : ""}, pero Dirección aún no ha vinculado un estudiante a tu perfil.</p>
+      </div>`;
+  }
+  const stu = currentChild();
+  const childPicker = S.students.length > 1
+    ? `<div class="card" style="margin-bottom:14px"><div class="row" style="align-items:center">
+        <div><b>Estudiante seleccionado</b><p class="muted">Tienes ${S.students.length} estudiantes asociados a tu cuenta.</p></div>
+        <select data-change="pickChild" style="max-width:320px">${opts(S.students.map((s) => [lower(s.email), `${s.name} (${s.sectionId})`]), lower(stu.email))}</select>
+      </div></div>`
+    : "";
+
+  const tabs = {
+    inicio: () => apoderadoInicio(stu),
+    notas: () => apoderadoNotas(stu),
+    asistencia: () => apoderadoAsistencia(stu),
+    tareas: () => apoderadoTareas(stu),
+    horario: () => apoderadoHorario(stu),
+    comunicados: () => renderAnnouncementsFeed("apoderado"),
+  };
+  return childPicker + (tabs[S.tab] || tabs.inicio)();
+}
+
+function apoderadoInicio(stu) {
+  const secInfo = S.sections.find((s) => s.id === stu.sectionId);
+  const present = S.attendance.filter((a) => a.status === "Presente" || a.status === "Tardanza").length;
+  const attPct = S.attendance.length ? Math.round((present / S.attendance.length) * 100) : null;
+  const avgs = courseAverages(S.grades);
+  const general = avg(avgs.map((a) => a.avg));
+  const tsks = S.tasks.filter((t) => t.sectionId === stu.sectionId);
+  const pendingTasks = tsks.filter((t) => !S.submissions.some((s) => s.taskId === t.id)).length;
+  const clsNow = currentClassForSection(stu.sectionId);
+  const anns = visibleAnnouncements("apoderado").slice(0, 4);
+
+  return `
+    <div class="grid2" style="margin-bottom:16px">
+      <div class="card">
+        <span class="chip ok">${esc(stu.gradeId)}.º Secundaria · Sección ${esc(stu.section)}</span>
+        ${secInfo?.room ? `<span class="chip blue" style="margin-left:6px">${esc(secInfo.room)}</span>` : ""}
+        <h2 style="margin-top:8px">${esc(stu.name)}</h2>
+        <p class="muted">Código: ${esc(stu.code || "—")}</p>
+        <p class="muted" style="margin-top:6px">Tutor asignado: <b>${esc(secInfo?.tutorName || secInfo?.tutorEmail || "Por asignar")}</b>${secInfo?.tutorEmail ? ` (${esc(secInfo.tutorEmail)})` : ""}</p>
+        <div class="grid4" style="margin-top:14px">
+          <div class="kpi"><span class="muted">Promedio</span><b>${general ?? "—"}${general != null ? "/20" : ""}</b></div>
+          <div class="kpi"><span class="muted">Asistencia</span><b>${attPct != null ? attPct + "%" : "—"}</b></div>
+          <div class="kpi"><span class="muted">Tareas totales</span><b>${tsks.length}</b></div>
+          <div class="kpi"><span class="muted">Por entregar</span><b>${pendingTasks}</b></div>
+        </div>
+      </div>
+      <div class="card" style="border-left:4px solid var(--accent)">
+        <span class="muted">Horario en tiempo real (Hora Perú)</span>
+        <h3 style="margin:6px 0">${clsNow.status === "now" ? "🟢 En clase ahora" : clsNow.status === "next" ? "🟡 Próxima clase" : "⚪ Estado del horario"}</h3>
+        ${clsNow.entry ? `<p style="font-size:1.1rem;font-weight:600;color:var(--accent2)">${esc(clsNow.entry.courseName)}</p>
+          <p class="muted">${esc(clsNow.entry.start)} – ${esc(clsNow.entry.end)} · ${esc(clsNow.entry.room)} · ${esc(clsNow.entry.teacherName || "Sin docente")}</p>` : `<p class="muted">${esc(clsNow.msg)}</p>`}
+        <button class="btn sm ghost" style="margin-top:10px" data-act="tab" data-t="horario">Ver horario completo y tutor</button>
+      </div>
+    </div>
+    <h3 class="sec">Notificaciones y Eventos de Dirección</h3>
+    <div class="stack" style="margin-bottom:16px">
+      ${anns.map((a) => `<div class="card">
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px">${annTypeChip(a.type)} ${a.eventDate ? `<span class="chip">📅 ${esc(a.eventDate)}</span>` : ""}</div>
+        <b>${esc(a.title)}</b>
+        <p class="muted" style="margin:4px 0">${esc(a.body)}</p>
+        <span class="muted" style="font-size:.75rem">${esc(a.author || "Dirección")} · ${esc(a.date || "")}</span>
+      </div>`).join("") || `<div class="empty">No hay notificaciones recientes.</div>`}
+    </div>`;
+}
+
+function apoderadoNotas(stu) {
+  return alumnoNotas(stu);
+}
+
+function apoderadoAsistencia(stu) {
+  const total = S.attendance.length;
+  const pres = S.attendance.filter((a) => a.status === "Presente").length;
+  const tard = S.attendance.filter((a) => a.status === "Tardanza").length;
+  const just = S.attendance.filter((a) => a.status === "Justificado").length;
+  const aus = S.attendance.filter((a) => a.status === "Ausente").length;
+  const pct = total ? Math.round(((pres + tard) / total) * 100) : null;
+  const badgeCls = (st) => ({ Presente: "ok", Tardanza: "warn", Justificado: "blue", Ausente: "bad" }[st] || "");
+  return `
+    <h2>Asistencia de ${esc(stu.name)} — Sección ${esc(stu.sectionId)}</h2>
+    <div class="grid4" style="margin:12px 0 16px">
+      <div class="card kpi"><span class="muted">% Asistencia</span><b>${pct != null ? pct + "%" : "—"}</b></div>
+      <div class="card kpi"><span class="muted">Presentes</span><b>${pres}</b></div>
+      <div class="card kpi"><span class="muted">Tardanzas / Just.</span><b>${tard} / ${just}</b></div>
+      <div class="card kpi"><span class="muted">Ausencias</span><b>${aus}</b></div>
+    </div>
+    ${tbl(["Fecha", "Sección", "Estado", "Registrado por"], [...S.attendance].sort((a, b) => String(b.date).localeCompare(String(a.date))).map((a) => `<tr>
+      <td><b>${esc(a.date)}</b></td><td>${esc(a.sectionId)}</td><td><span class="chip ${badgeCls(a.status)}">${esc(a.status)}</span></td><td class="muted">${esc(a.markedBy || "—")}</td>
+    </tr>`).join(""))}`;
+}
+
+function apoderadoTareas(stu) {
+  const tsks = S.tasks.filter((t) => t.sectionId === stu.sectionId).sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
+  return `
+    <h2>Tareas y Entregas de ${esc(stu.name)} — Sección ${esc(stu.sectionId)}</h2>
+    <div class="stack" style="margin-top:12px">
+      ${tsks.map((t) => {
+        const sub = S.submissions.find((s) => s.taskId === t.id);
+        const late = isTaskLate(t);
+        let stChip = `<span class="chip ${late ? "bad" : "warn"}">${late ? "Vencida · Sin entrega" : "Pendiente"}</span>`;
+        if (sub) {
+          stChip = sub.grade != null
+            ? `<span class="chip ok">Calificado · ${sub.grade}/20</span>`
+            : subStatusChip(sub.status || "Entregado");
+        }
+        return `<div class="card">
+          <div class="row" style="align-items:center">
+            <div>
+              <span class="chip">${esc(t.courseName)}</span> <span class="muted">Límite: ${esc(t.dueDateTime ? t.dueDateTime.replace("T", " ") : t.dueDate || "—")}</span>
+              <h3 style="margin-top:6px">${esc(t.title)}</h3>
+              <p class="muted">${esc(t.instructions)}</p>
+              ${sub?.teacherComment ? `<p class="muted" style="margin-top:6px;color:var(--accent2)">💬 Observación docente: "${esc(sub.teacherComment)}"</p>` : ""}
+            </div>
+            <div style="text-align:right;flex:0 0 auto">${stChip}</div>
+          </div>
+        </div>`;
+      }).join("") || `<div class="empty">No hay tareas asignadas en la sección ${esc(stu.sectionId)}.</div>`}
+    </div>`;
+}
+
+function apoderadoHorario(stu) {
+  const secInfo = S.sections.find((s) => s.id === stu.sectionId);
+  const sched = sectionSchedule(stu.sectionId);
+  return `
+    <h2>Horario Semanal y Tutor — Sección ${esc(stu.sectionId)}</h2>
+    <div class="card" style="margin:12px 0">
+      <div class="row" style="align-items:center">
+        <div><span class="muted">Grado y Sección</span><h3>${esc(stu.gradeId)}.º Secundaria · Sección ${esc(stu.section)}</h3></div>
+        <div><span class="muted">Aula</span><h3>${esc(secInfo?.room || "Por asignar")}</h3></div>
+        <div><span class="muted">Tutor Asignado</span><h3>${esc(secInfo?.tutorName || "Por asignar")}</h3><p class="muted">${esc(secInfo?.tutorEmail || "")}</p></div>
+      </div>
+    </div>
+    ${sched?.entries?.length ? scheduleGrid(sched.entries, "section") : `<div class="empty">Dirección aún no ha publicado el horario de la sección ${esc(stu.sectionId)}.</div>`}`;
 }
 
 /* ====================== PANEL DEL PROFESOR ====================== */
@@ -1151,7 +1481,19 @@ function profReportes() {
 
 /* ====================== PANEL DEL DIRECTOR ====================== */
 function directorView() {
-  return ({ inicio: dirInicio, colegio: dirColegio, docentes: dirDocentes, asignaciones: dirAsignaciones, alumnos: dirAlumnos, horarios: dirHorarios, academico: dirAcademico, ajustes: dirAjustes, auditoria: dirAuditoria }[S.tab] || dirInicio)();
+  return ({
+    inicio: dirInicio,
+    colegio: dirColegio,
+    docentes: dirDocentes,
+    asignaciones: dirAsignaciones,
+    alumnos: dirAlumnos,
+    apoderados: dirApoderados,
+    horarios: dirHorarios,
+    comunicados: dirComunicados,
+    academico: dirAcademico,
+    ajustes: dirAjustes,
+    auditoria: dirAuditoria,
+  }[S.tab] || dirInicio)();
 }
 
 function dirInicio() {
@@ -1362,6 +1704,80 @@ function dirAlumnos() {
     ${studentTable(S.role === "director")}`;
 }
 
+function dirApoderados() {
+  const activeStudents = [...S.students].filter((s) => s.active !== false).sort(byName);
+  const parents = [...S.parents].sort(byName);
+  return `
+    <h2>Gestión de Apoderados</h2>
+    <p class="muted" style="margin:4px 0 12px">Registra a los padres o apoderados con su correo Gmail y asócialos a sus estudiantes para que vean notas, asistencia, tareas, horarios, tutor y comunicados.</p>
+    <div class="card" style="margin:12px 0">
+      <h3>Registrar nuevo apoderado</h3>
+      <form data-form="addParent" class="stack" style="margin-top:8px">
+        <div class="row" style="align-items:end">
+          <label class="lbl">Nombre completo<input name="name" required maxlength="120" placeholder="Nombre y Apellidos"></label>
+          <label class="lbl">Correo Gmail (con el que ingresará)<input name="email" type="email" required placeholder="apoderado@gmail.com"></label>
+          <label class="lbl">Teléfono<input name="phone" maxlength="30" placeholder="987654321"></label>
+          <label class="lbl">Parentesco<select name="relationship"><option value="Madre">Madre</option><option value="Padre">Padre</option><option value="Apoderado">Apoderado</option><option value="Tutor legal">Tutor legal</option></select></label>
+        </div>
+        <label class="lbl">Asociar alumno inicial<select name="studentEmail"><option value="">— Seleccionar luego —</option>${opts(activeStudents.map((s) => [lower(s.email), `${s.name} (${s.sectionId})`]), "")}</select></label>
+        <button class="btn" type="submit" style="max-width:240px">Registrar Apoderado</button>
+      </form>
+    </div>
+    <h3 class="sec">Apoderados registrados (${parents.length})</h3>
+    <div class="stack">
+      ${parents.map((p) => {
+        const linked = Array.isArray(p.studentEmails) ? p.studentEmails.map(lower) : [];
+        const available = activeStudents.filter((s) => !linked.includes(lower(s.email)));
+        return `<div class="card">
+          <div class="row" style="align-items:center">
+            <div>
+              <b>${esc(p.name)}</b> <span class="chip">${esc(p.relationship || "Apoderado")}</span>
+              <span class="chip ${p.active !== false ? "ok" : "bad"}">${p.active !== false ? "Activo" : "Inactivo"}</span>
+              <div class="muted">${esc(p.email)}${p.phone ? ` · Tel: ${esc(p.phone)}` : ""}</div>
+            </div>
+            <div style="text-align:right;flex:0 0 auto">
+              <button class="btn sm ghost" data-act="toggleParent" data-id="${esc(p.id)}">${p.active !== false ? "Dar de baja" : "Reactivar"}</button>
+              <button class="btn sm bad" data-act="delParent" data-id="${esc(p.id)}">Eliminar</button>
+            </div>
+          </div>
+          <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+            <span class="muted" style="font-size:.8rem">Alumnos asociados (${linked.length}):</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0">
+              ${linked.map((se) => {
+                const st = S.students.find((x) => lower(x.email) === se);
+                const sec = st ? S.sections.find((x) => x.id === st.sectionId) : null;
+                return `<span class="chip blue">${esc(st ? `${st.name} (${st.sectionId}${sec?.tutorName ? ` · Tutor: ${sec.tutorName}` : ""})` : se)}
+                  <button type="button" data-act="unlinkParentStudent" data-parent="${esc(p.id)}" data-student="${esc(se)}" title="Desvincular" style="margin-left:4px;color:#fca5a5;font-weight:700">✕</button></span>`;
+              }).join("") || `<span class="muted">Ninguno</span>`}
+            </div>
+            ${available.length ? `<form data-form="linkParentStudent" data-id="${esc(p.id)}" class="row" style="align-items:end;margin-top:8px;max-width:520px">
+              <label class="lbl">Asociar otro alumno<select name="studentEmail" required>${opts(available.map((s) => [lower(s.email), `${s.name} (${s.sectionId})`]), "")}</select></label>
+              <button class="btn sm" type="submit" style="max-width:140px">+ Asociar</button>
+            </form>` : ""}
+          </div>
+        </div>`;
+      }).join("") || `<div class="empty">Aún no hay apoderados registrados.</div>`}
+    </div>`;
+}
+
+function dirComunicados() {
+  return `
+    <h2>Lanzar Notificaciones y Eventos</h2>
+    <div class="card" style="margin:12px 0">
+      <form data-form="saveAnn" class="stack">
+        <div class="row" style="align-items:end">
+          <label class="lbl">Tipo<select name="type"><option value="Notificación">🔔 Notificación</option><option value="Evento">📅 Evento</option><option value="Comunicado">📢 Comunicado</option><option value="Urgente">🚨 Urgente</option></select></label>
+          <label class="lbl">Fecha del evento (opcional)<input name="eventDate" type="date"></label>
+          <label class="lbl">Dirigido a<select name="audience"><option value="todos">Todos (Alumnos, Apoderados y Docentes)</option><option value="alumnos_apoderados">Solo Alumnos y Apoderados</option><option value="docentes">Solo Docentes</option></select></label>
+        </div>
+        <label class="lbl">Título<input name="title" required maxlength="120" placeholder="Ej. Reunión de Padres / Feria de Ciencias"></label>
+        <label class="lbl">Mensaje / Detalles<textarea name="body" rows="3" required maxlength="1500" placeholder="Detalles, lugar, hora..."></textarea></label>
+        <button class="btn" type="submit" style="max-width:260px">Publicar Notificación / Evento</button>
+      </form>
+    </div>
+    ${renderAnnouncementsFeed("director", { allowDelete: true })}`;
+}
+
 function dirHorarios() {
   const { days, slots } = buildTimeSlots(schedCfg());
   const secs = getSections();
@@ -1382,7 +1798,7 @@ function dirHorarios() {
       <p class="muted" style="margin:6px 0">${d.stats.placedHours} de ${d.stats.requiredHours} horas colocadas en ${d.stats.totalSections} secciones · ${d.stats.attempts} intento(s).</p>
       ${d.warnings.length ? `<div class="alert"><b>Advertencias (${d.warnings.length})</b><ul style="margin:6px 0 0 18px;list-style:disc;font-size:.84rem">${d.warnings.slice(0, 8).map((w) => `<li>${w.type === "sin_docente" ? `Sección ${esc(w.sectionId)}: ${esc(w.courseName)} sin docente asignado` : w.type === "sobrecarga" ? `${esc(w.teacherEmail)}: ${w.hours} h asignadas, máximo ${w.max} h` : `${esc(w.teacherEmail)}: docente inactivo o inexistente (${w.hours} h)`}</li>`).join("")}${d.warnings.length > 8 ? `<li>… y ${d.warnings.length - 8} más</li>` : ""}</ul></div>` : ""}
       ${d.conflicts.length ? tbl(["Sección", "Curso", "Horas sin ubicar", "Motivo"], d.conflicts.slice(0, 30).map((c) => `<tr><td>${esc(c.sectionId)}</td><td>${esc(c.courseName)}</td><td>${c.missingHours}</td><td class="muted">${esc(c.reason)}</td></tr>`).join("")) : ""}
-      <div class="row" style="margin-top:10px;max-width:460px"><button class="btn ok" data-act="publishSched" ${d.conflicts.length ? "disabled" : ""}>Publicar horarios</button><button class="btn ghost" data-act="discardDraft">Descartar borrador</button></div>
+      <div class="row" style="margin-top:10px;max-width:520px"><button class="btn ok" data-act="publishSched" ${!d.entries.length ? "disabled" : ""}>${d.conflicts.length ? "Publicar horarios (con advertencias)" : "Publicar horarios"}</button><button class="btn ghost" data-act="discardDraft">Descartar borrador</button></div>
     </div>` : "";
 
   const secObj = secs.find((s) => s.id === sec);
@@ -1411,7 +1827,8 @@ function dirHorarios() {
       <div><b>Generación automática (${slots[0].start} – ${lastBlock.end})</b>
         <p class="muted">${slots.filter((x) => !x.isBreak).length} bloques de ${CONFIG.scheduleDefaults.hourDurationMin} min · Recreo de ${CONFIG.scheduleDefaults.breakDurationMin} min tras el bloque ${CONFIG.scheduleDefaults.breakAfterBlock}. Usa las asignaciones, la disponibilidad y las horas máximas de cada docente.</p>
         ${meta ? `<p class="muted">Publicado ${new Date(meta.publishedAt).toLocaleString("es-PE", { timeZone: CONFIG.timezone })}${outdated ? ` · <b style="color:var(--warn)">desactualizado: cambiaron asignaciones o cursos</b>` : ""}</p>` : `<p class="muted">Aún no hay horario publicado.</p>`}</div>
-      <button class="btn" data-act="genSched" ${S.busy ? "disabled" : ""}>⚡ Generar borrador</button></div></div>
+      <button class="btn" data-act="genSched" ${S.busy ? "disabled" : ""}>⚡ Generar borrador</button>
+      ${!d && publishedEntries.length ? `<button class="btn ok" data-act="publishCurrentSched">📢 Publicar horario actual</button>` : ""}</div></div>
     ${panel}
     <div class="row" style="align-items:center;margin:12px 0">
       <h3>Vista ${d ? "del borrador" : "publicada"}:</h3>
@@ -1511,8 +1928,9 @@ function dirAuditoria() {
 /* ====================== PANEL DE SECRETARÍA ====================== */
 function secretariaView() {
   const tabs = {
-    inicio: () => `<h2>Dirección / Secretaría</h2><div class="grid4" style="margin-top:12px"><div class="card kpi"><span class="muted">Estudiantes</span><b>${S.students.length}</b></div><div class="card kpi"><span class="muted">Secciones</span><b>${S.sections.length}</b></div><div class="card kpi"><span class="muted">Trámites pendientes</span><b>${S.tramites.filter((t) => t.status === "Pendiente").length}</b></div></div>`,
+    inicio: () => `<h2>Dirección / Secretaría</h2><div class="grid4" style="margin-top:12px"><div class="card kpi"><span class="muted">Estudiantes</span><b>${S.students.length}</b></div><div class="card kpi"><span class="muted">Apoderados</span><b>${S.parents.length}</b></div><div class="card kpi"><span class="muted">Secciones</span><b>${S.sections.length}</b></div><div class="card kpi"><span class="muted">Trámites pendientes</span><b>${S.tramites.filter((t) => t.status === "Pendiente").length}</b></div></div>`,
     alumnos: dirAlumnos,
+    apoderados: dirApoderados,
     conducta: () => `
       <h2>Registro de Conducta (0–20)</h2>
       <div class="card" style="margin:12px 0">
@@ -1531,16 +1949,7 @@ function secretariaView() {
         ${S.tramites.map((t) => `<div class="card"><div class="row" style="align-items:center"><div><b>${esc(t.type)}</b> · ${esc(t.studentName)} · <span class="chip ${t.status === "Aprobado" ? "ok" : t.status === "Rechazado" ? "bad" : "warn"}">${esc(t.status)}</span><p class="muted">${esc(t.detail)}</p></div>
           ${t.status === "Pendiente" ? `<div style="text-align:right;flex:0 0 auto"><button class="btn sm ok" data-act="approveTramite" data-id="${esc(t.id)}">Aprobar</button> <button class="btn sm bad" data-act="rejectTramite" data-id="${esc(t.id)}">Rechazar</button></div>` : ""}</div></div>`).join("") || `<div class="empty">No hay solicitudes de trámites.</div>`}
       </div>`,
-    comunicados: () => `
-      <h2>Comunicados Institucionales</h2>
-      <div class="card" style="margin:12px 0">
-        <form data-form="saveAnn" class="stack">
-          <label class="lbl">Título<input name="title" required maxlength="120"></label>
-          <label class="lbl">Mensaje<textarea name="body" rows="3" required maxlength="1500"></textarea></label>
-          <button class="btn" type="submit">Publicar comunicado</button>
-        </form>
-      </div>
-      <div class="stack">${S.announcements.map((a) => `<div class="card"><div class="row" style="align-items:center"><div><b>${esc(a.title)}</b><p class="muted">${esc(a.body)}</p><span class="muted" style="font-size:.75rem">${esc(a.author)} · ${esc(a.date)}</span></div><div style="text-align:right;flex:0 0 auto"><button class="btn sm bad" data-act="delAnn" data-id="${esc(a.id)}">Eliminar</button></div></div></div>`).join("")}</div>`,
+    comunicados: dirComunicados,
   };
   return (tabs[S.tab] || tabs.inicio)();
 }
@@ -1548,9 +1957,8 @@ function secretariaView() {
 /* ====================== render principal ====================== */
 function view() {
   if (!S.user) return loginView();
-  if (!S.user.verified) return verifyView();
   if (S.loading || !S.role) return topbar() + `<div class="center"><div class="spin"></div></div>`;
-  const body = ({ alumno: alumnoView, profesor: profesorView, director: directorView, secretaria: secretariaView }[S.role] || alumnoView)();
+  const body = ({ alumno: alumnoView, apoderado: apoderadoView, profesor: profesorView, director: directorView, secretaria: secretariaView }[S.role] || alumnoView)();
   return topbar() + nav() + `<main class="wrap">${errBanner()}${body}</main>`;
 }
 
@@ -1562,23 +1970,23 @@ const modalButtons = (ok) => `<div class="row"><button type="button" class="btn 
 /* ====================== acciones (clic) ====================== */
 const A = {
   demo: (d) => data.loginDemo(d.role).then(() => toast(`Sesión iniciada como ${ROLE_LABEL[d.role]}`, "ok")).catch((e) => toast(e.message, "bad")),
-  login: () => data.login().catch((e) => toast(fmtErr(e), "bad")),
-  logout: () => { data.logout(); toast("Sesión cerrada"); },
-  resetPass: () => {
-    const email = prompt("Ingresa tu correo para restablecer tu contraseña:");
-    if (!email) return;
-    data.resetPassword(email.trim()).then(() => toast("Revisa tu correo para restablecer la contraseña", "ok")).catch((e) => toast(fmtErr(e), "bad"));
+  login: () => {
+    const lockSec = checkAuthLock();
+    if (lockSec > 0) return toast(`Espera ${lockSec}s antes de volver a intentar.`, "bad");
+    return data.login().catch((e) => toast(fmtErr(e), "bad"));
   },
+  openGoogleSim: () => {
+    const lockSec = checkAuthLock();
+    if (lockSec > 0) return toast(`Espera ${lockSec}s antes de volver a intentar.`, "bad");
+    $modal.innerHTML = modalSheet("googleSimAuth", "", `<h3>Continuar con Google (Modo Local)</h3>
+      <p class="muted">Ingresa el correo Gmail para verificar si existe en la base de datos del colegio.</p>
+      <label class="lbl">Correo Gmail<input name="email" type="email" required placeholder="usuario@gmail.com" value="adminnegocio1923@gmail.com"></label>
+      <p class="muted" style="font-size:.78rem">Cuentas de prueba en base de datos: <code>${esc(CONFIG.ownerEmail)}</code>, <code>matematicas@colegio.edu.pe</code>, <code>alumno@colegio.edu.pe</code>, <code>apoderado@gmail.com</code></p>
+      ${modalButtons("Verificar e ingresar")}`);
+  },
+  logout: () => { clearTimeout(idleTimer); data.logout(); toast("Sesión cerrada"); },
   retryLoad: async () => {
     try { const u = await data.refreshUser(); handleUser(u); } catch (e) { toast(fmtErr(e), "bad"); }
-  },
-  resendVerif: () => data.resendVerification().then(() => toast("Correo de verificación reenviado", "ok")).catch((e) => toast(fmtErr(e), "bad")),
-  checkVerif: async () => {
-    try {
-      const u = await data.refreshUser();
-      if (u && u.verified) handleUser(u);
-      else toast("Aún no detectamos la verificación. Abre el enlace del correo e inténtalo de nuevo.", "bad");
-    } catch (e) { toast(fmtErr(e), "bad"); }
   },
   tab: (d) => { S.tab = d.t; ensureProfSelection(); scheduleRender(); },
   pickCourse: (d) => { S.selectedCourse = d.id; scheduleRender(); },
@@ -1625,6 +2033,34 @@ const A = {
     if (!confirm("¿Eliminar este curso?")) return;
     try { await data.remove("courses", d.id); await logAudit("DELETE_COURSE", d.id); toast("Curso eliminado", "ok"); } catch (e) { toast(fmtErr(e), "bad"); }
   },
+  toggleParent: async (d) => {
+    const p = S.parents.find((x) => x.id === d.id);
+    if (!p) return;
+    try {
+      await data.set("parents", p.id, { active: p.active === false, updatedAt: data.stamp() });
+      await logAudit(p.active === false ? "REACTIVATE_PARENT" : "DEACTIVATE_PARENT", p.email);
+      toast(p.active === false ? "Apoderado reactivado" : "Apoderado dado de baja", "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
+  delParent: async (d) => {
+    const p = S.parents.find((x) => x.id === d.id);
+    if (!p || !confirm(`¿Eliminar al apoderado ${p.name} (${p.email})?`)) return;
+    try {
+      await data.remove("parents", p.id);
+      await logAudit("DELETE_PARENT", p.email);
+      toast("Apoderado eliminado", "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
+  unlinkParentStudent: async (d) => {
+    const p = S.parents.find((x) => x.id === d.parent);
+    if (!p) return;
+    const next = (p.studentEmails || []).filter((x) => lower(x) !== lower(d.student));
+    try {
+      await data.set("parents", p.id, { studentEmails: next, updatedAt: data.stamp() });
+      await logAudit("UNLINK_PARENT_STUDENT", `${p.email} <-/-> ${d.student}`);
+      toast("Estudiante desvinculado del apoderado", "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
   toggleStudent: async (d) => {
     const s = S.students.find((x) => x.id === d.id);
     if (!s) return;
@@ -1654,8 +2090,9 @@ const A = {
   publishSched: async () => {
     const d = S.draft;
     if (!d) return toast("Genera un borrador primero.", "bad");
-    if (d.conflicts.length) return toast("No se puede publicar con conflictos.", "bad");
-    if (d.warnings.length && !confirm(`Hay ${d.warnings.length} advertencia(s) (cursos sin docente, sobrecargas). ¿Publicar de todas formas?`)) return;
+    if (!d.entries.length) return toast("El borrador no tiene bloques generados.", "bad");
+    if (d.conflicts.length && !confirm(`Hay ${d.conflicts.length} conflicto(s) o curso(s) sin completar horas. ¿Publicar los ${d.entries.length} bloques generados de todas formas?`)) return;
+    if (!d.conflicts.length && d.warnings.length && !confirm(`Hay ${d.warnings.length} advertencia(s) (cursos sin docente, sobrecargas). ¿Publicar de todas formas?`)) return;
     try {
       const ops = getSections().map((s) => ({ col: "schedules", id: s.id, payload: { sectionId: s.id, entries: d.entries.filter((e) => e.sectionId === s.id), generatedAt: d.generatedAt } }));
       ops.push({ col: "schedules", id: "_meta", payload: { publishedAt: Date.now(), publishedBy: myEmail(), signature: asgSignature(), requiredHours: d.stats.requiredHours, placedHours: d.stats.placedHours, sections: d.stats.totalSections } });
@@ -1665,6 +2102,21 @@ const A = {
       S.draft = null;
       toast(`Horarios publicados para ${d.stats.totalSections} secciones`, "ok");
       scheduleRender();
+    } catch (e) { toast(fmtErr(e), "bad"); }
+  },
+  publishCurrentSched: async () => {
+    const entries = allPublishedEntries();
+    if (!entries.length) return toast("No hay clases programadas para publicar.", "bad");
+    try {
+      await data.set("schedules", "_meta", {
+        publishedAt: Date.now(),
+        publishedBy: myEmail(),
+        signature: asgSignature(),
+        placedHours: entries.length,
+        sections: getSections().length,
+      });
+      await logAudit("PUBLISH_SCHEDULE_MANUAL", `${entries.length} bloques publicados`);
+      toast("Horarios publicados y visibles para alumnos, docentes y apoderados", "ok");
     } catch (e) { toast(fmtErr(e), "bad"); }
   },
 
@@ -1977,6 +2429,8 @@ document.addEventListener("click", (e) => {
 });
 
 const C = {
+  pickChild: (el) => { S.selectedChildEmail = lower(el.value); rescope(); scheduleRender(); },
+  annFilter: (el) => { S.annFilter = el.value; scheduleRender(); },
   periodFilter: (el) => { S.periodFilter = el.value; scheduleRender(); },
   profPeriod: (el) => { S.profPeriod = el.value; scheduleRender(); },
   profEvalType: (el) => { S.profEvalType = el.value; scheduleRender(); },
@@ -2099,8 +2553,9 @@ async function saveManualSchedEntry(fd, editId) {
     : [...curEntries, candidate];
 
   await data.set("schedules", sectionId, { sectionId, entries: nextEntries, generatedAt: Date.now() });
+  await data.set("schedules", "_meta", { publishedAt: Date.now(), publishedBy: myEmail(), signature: asgSignature(), sections: getSections().length });
   await logAudit(editId ? "EDIT_SCHEDULE_ENTRY" : "ADD_SCHEDULE_ENTRY", `${sectionId} ${DAYS[dayIdx]} ${start}-${end} (${candidate.courseName})`);
-  toast(editId ? "Bloque de horario actualizado" : `Clase agregada al horario de ${sectionId}`, "ok");
+  toast(editId ? "Bloque de horario actualizado" : `Clase agregada y publicada en el horario de ${sectionId}`, "ok");
 }
 
 document.addEventListener("change", (e) => {
@@ -2112,12 +2567,11 @@ document.addEventListener("change", (e) => {
 
 /* ====================== formularios ====================== */
 const F = {
-  emailAuth: async (fd, form, e) => {
-    const email = String(fd.get("email")).trim();
-    if ((e.submitter?.value || "login") === "register") {
-      await data.register(email, fd.get("password"), email.split("@")[0]);
-      toast("Cuenta creada. Te enviamos un correo para verificarla.", "ok");
-    } else await data.loginEmail(email, fd.get("password"));
+  googleSimAuth: async (fd) => {
+    const email = lower(fd.get("email"));
+    if (!email || !/.+@.+\..+/.test(email)) throw new Error("Ingresa un correo Gmail válido.");
+    closeModal();
+    await data.loginGoogleSim(email);
   },
 
   /* --- director: estructura --- */
@@ -2125,8 +2579,8 @@ const F = {
     const tutorEmail = lower(fd.get("tutorEmail"));
     const t = S.staff.find((x) => lower(x.email) === tutorEmail);
     await data.set("sections", form.dataset.id, { room: String(fd.get("room")).trim(), tutorEmail, tutorName: t?.name || "" });
-    await logAudit("EDIT_SECTION", form.dataset.id);
-    toast("Sección actualizada", "ok");
+    await logAudit("ASSIGN_TUTOR", `${form.dataset.id} -> ${tutorEmail || "sin tutor"}`);
+    toast(tutorEmail ? `Sección ${form.dataset.id} y tutor (${t?.name || tutorEmail}) guardados` : "Sección actualizada", "ok");
   },
   addSection: async (fd, form) => {
     const gradeId = String(fd.get("gradeId"));
@@ -2254,6 +2708,38 @@ const F = {
     });
     await logAudit("ENROLL_STUDENT", `${fd.get("name")} -> ${secId}`);
     resetForm(form); toast("Estudiante matriculado", "ok");
+  },
+  addParent: async (fd, form) => {
+    const email = lower(fd.get("email"));
+    const name = String(fd.get("name") || "").trim();
+    if (!email || !/.+@.+\..+/.test(email)) throw new Error("Ingresa un correo válido para el apoderado.");
+    if (!name) throw new Error("Ingresa el nombre del apoderado.");
+    if (S.parents.some((p) => lower(p.email) === email)) throw new Error("Ya existe un apoderado registrado con ese correo.");
+    const stuEmail = lower(fd.get("studentEmail"));
+    const studentEmails = stuEmail ? [stuEmail] : [];
+    await data.set("parents", email, {
+      email,
+      name,
+      phone: String(fd.get("phone") || "").trim(),
+      relationship: String(fd.get("relationship") || "Apoderado"),
+      studentEmails,
+      active: true,
+      createdAt: data.stamp(),
+    });
+    await logAudit("ADD_PARENT", `${name} (${email})${stuEmail ? ` -> ${stuEmail}` : ""}`);
+    resetForm(form);
+    toast("Apoderado registrado correctamente", "ok");
+  },
+  linkParentStudent: async (fd, form) => {
+    const p = S.parents.find((x) => x.id === form.dataset.id);
+    if (!p) throw new Error("No se encontró el apoderado.");
+    const stuEmail = lower(fd.get("studentEmail"));
+    if (!stuEmail) throw new Error("Selecciona un estudiante.");
+    const current = Array.isArray(p.studentEmails) ? p.studentEmails.map(lower) : [];
+    if (current.includes(stuEmail)) throw new Error("Ese estudiante ya está asociado a este apoderado.");
+    await data.set("parents", p.id, { studentEmails: [...current, stuEmail], updatedAt: data.stamp() });
+    await logAudit("LINK_PARENT_STUDENT", `${p.email} -> ${stuEmail}`);
+    toast("Estudiante asociado al apoderado", "ok");
   },
 
   /* --- profesor --- */
@@ -2529,9 +3015,24 @@ const F = {
     resetForm(form); toast("Conducta registrada", "ok");
   },
   saveAnn: async (fd, form) => {
-    await data.set("announcements", data.newId(), { title: String(fd.get("title")), body: String(fd.get("body")), author: S.user.name, date: peruToday() });
-    await logAudit("PUBLISH_ANNOUNCEMENT", fd.get("title"));
-    resetForm(form); toast("Comunicado publicado", "ok");
+    const title = String(fd.get("title") || "").trim();
+    const body = String(fd.get("body") || "").trim();
+    const type = String(fd.get("type") || "Comunicado");
+    const eventDate = String(fd.get("eventDate") || "").trim();
+    const audience = String(fd.get("audience") || "todos");
+    await data.set("announcements", data.newId(), {
+      title,
+      body,
+      type,
+      eventDate,
+      audience,
+      author: S.user?.name || "Dirección",
+      date: peruToday(),
+      createdAt: Date.now(),
+    });
+    await logAudit("PUBLISH_ANNOUNCEMENT", `[${type}] ${title}`);
+    resetForm(form);
+    toast(`${type} publicado correctamente`, "ok");
   },
 };
 
