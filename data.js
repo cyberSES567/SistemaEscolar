@@ -488,9 +488,10 @@ if (isCloud) {
       await fs.setDoc(fs.doc(db, col, id), payload, { merge: true });
     },
     async batchSet(ops) {
-      for (let i = 0; i < ops.length; i += 400) {
+      // Lotes de 10 para no exceder el límite de 20 lecturas (get/exists) de reglas Firestore por batch.
+      for (let i = 0; i < ops.length; i += 10) {
         const b = fs.writeBatch(db);
-        ops.slice(i, i + 400).forEach((o) => b.set(fs.doc(db, o.col, o.id), o.payload, { merge: true }));
+        ops.slice(i, i + 10).forEach((o) => b.set(fs.doc(db, o.col, o.id), o.payload, { merge: true }));
         await b.commit();
       }
     },

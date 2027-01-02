@@ -2066,7 +2066,10 @@ const A = {
       await data.set("settings", "school", { tramitesEnabled: next });
       await logAudit("TOGGLE_TRAMITES", `tramitesEnabled=${next}`);
       toast(next ? "Módulo de Trámites habilitado" : "Módulo de Trámites bloqueado", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   approveTramite: (d) => resolveTramite(d.id, "Aprobado"),
   rejectTramite: (d) => resolveTramite(d.id, "Rechazado"),
@@ -2086,7 +2089,10 @@ const A = {
       await data.batchSet(ops);
       await logAudit("INIT_SCHOOL", `${ops.length - 1} documentos creados`);
       toast("Colegio inicializado en Firebase", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   delSection: async (d) => {
     if (S.students.some((s) => s.sectionId === d.id)) return toast("La sección tiene alumnos matriculados. Muévelos antes de eliminarla.", "bad");
@@ -2106,7 +2112,10 @@ const A = {
       await data.set("parents", p.id, { active: p.active === false, updatedAt: data.stamp() });
       await logAudit(p.active === false ? "REACTIVATE_PARENT" : "DEACTIVATE_PARENT", p.email);
       toast(p.active === false ? "Apoderado reactivado" : "Apoderado dado de baja", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   delParent: async (d) => {
     const p = S.parents.find((x) => x.id === d.id);
@@ -2115,7 +2124,10 @@ const A = {
       await data.remove("parents", p.id);
       await logAudit("DELETE_PARENT", p.email);
       toast("Apoderado eliminado", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   unlinkParentStudent: async (d) => {
     const p = S.parents.find((x) => x.id === d.parent);
@@ -2125,7 +2137,10 @@ const A = {
       await data.set("parents", p.id, { studentEmails: next, updatedAt: data.stamp() });
       await logAudit("UNLINK_PARENT_STUDENT", `${p.email} <-/-> ${d.student}`);
       toast("Estudiante desvinculado del apoderado", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   toggleStudent: async (d) => {
     const s = S.students.find((x) => x.id === d.id);
@@ -2156,7 +2171,10 @@ const A = {
       }
       await logAudit("DELETE_STAFF", `${t.name} (${t.email})${tAsgs.length ? ` + ${tAsgs.length} asignaciones` : ""}`);
       toast(`Registro eliminado: ${t.name}`, "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   delStudent: async (d) => {
     const s = S.students.find((x) => x.id === d.id);
@@ -2174,7 +2192,10 @@ const A = {
         S.draft = generateSmartSchedule({ sections: secs, courses: crs, assignments: S.assignments, teachers: S.staff.filter((t) => t.role === "profesor"), cfg: schedCfg(), attempts: 40 });
         S.schedView = "section";
         toast(S.draft.conflicts.length ? `Borrador con ${S.draft.conflicts.length} conflicto(s). Revísalos antes de publicar.` : "Borrador generado sin conflictos.", S.draft.conflicts.length ? "bad" : "ok");
-      } catch (e) { toast(fmtErr(e), "bad"); }
+      } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
       S.busy = false; scheduleRender();
     }, 30);
   },
@@ -2194,7 +2215,10 @@ const A = {
       S.draft = null;
       toast(`Horarios publicados para ${d.stats.totalSections} secciones`, "ok");
       scheduleRender();
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   publishCurrentSched: async () => {
     const entries = allPublishedEntries();
@@ -2209,7 +2233,10 @@ const A = {
       });
       await logAudit("PUBLISH_SCHEDULE_MANUAL", `${entries.length} bloques publicados`);
       toast("Horarios publicados y visibles para alumnos, docentes y apoderados", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
 
   migrate: async () => {
@@ -2219,7 +2246,10 @@ const A = {
       const r = await migrateLegacy();
       await logAudit("MIGRATE_LEGACY", JSON.stringify(r));
       toast(`Migración terminada: ${r.students} estudiantes, ${r.records} registros, ${r.skipped} sin resolver, ${r.errors} con error.`, r.errors ? "bad" : "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
     S.busy = false; scheduleRender();
   },
   toggleStrict: async () => {
@@ -2238,7 +2268,10 @@ const A = {
           toast("Modo estricto activado", "ok");
         }
       }
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
     S.busy = false; scheduleRender();
   },
 
@@ -2340,7 +2373,10 @@ const A = {
       await data.set("evaluations", ev.id, { status: d.status, updatedAt: data.stamp() });
       await logAudit("EVAL_STATUS", `${ev.title} -> ${d.status}`);
       toast(`Evaluación marcada como ${d.status}`, "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   delEval: async (d) => {
     const ev = S.evaluations.find((x) => x.id === d.id);
@@ -2349,7 +2385,10 @@ const A = {
       await data.remove("evaluations", ev.id);
       await logAudit("DELETE_EVALUATION", ev.title);
       toast("Evaluación eliminada", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   openNewTask: () => {
     $modal.innerHTML = modalSheet("newTask", "", `<h3>Nueva Tarea</h3>
@@ -2403,7 +2442,10 @@ const A = {
       await data.remove("grades", d.id);
       await logAudit("DELETE_GRADE", `${g.studentName} · ${g.courseName} · ${g.evalName}`);
       toast("Nota eliminada", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   editGrade: (d) => {
     const g = S.grades.find((x) => x.id === d.id);
@@ -2452,7 +2494,10 @@ const A = {
       await data.set("schedules", d.section, { sectionId: d.section, entries: next, generatedAt: Date.now() });
       await logAudit("DELETE_SCHEDULE_ENTRY", `${d.section} (${d.id})`);
       toast("Bloque eliminado del horario", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   clearSectionSched: async (d) => {
     if (!confirm(`¿Limpiar todo el horario de la sección ${d.section}?`)) return;
@@ -2460,7 +2505,10 @@ const A = {
       await data.set("schedules", d.section, { sectionId: d.section, entries: [], generatedAt: Date.now() });
       await logAudit("CLEAR_SECTION_SCHEDULE", d.section);
       toast(`Horario de ${d.section} limpiado`, "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
 
   exportCsv: () => {
@@ -2583,7 +2631,10 @@ const C = {
       await data.set("students", s.id, { sectionId: sec.id, gradeId: sec.gradeId, section: sec.section });
       await logAudit("CHANGE_SECTION", `${s.email}: ${s.sectionId} -> ${sec.id}`);
       toast("Sección actualizada", "ok");
-    } catch (e) { toast(fmtErr(e), "bad"); }
+    } catch (e) {
+      console.error("[PortalColegio] error:", e?.code, e?.message, e);
+      toast(fmtErr(e), "bad");
+    }
   },
   assignTeacher: async (el) => {
     await removeOrChangeAssignment(el.dataset.section, el.dataset.course, lower(el.value));
