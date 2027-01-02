@@ -12,6 +12,10 @@ const $app = document.getElementById("app");
 const $modal = document.getElementById("modal");
 const $toasts = document.getElementById("toasts");
 
+const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>`;
+const EYE_OFF_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a18.5 18.5 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 4c6.5 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
+const pwInput = (attrs) => `<div class="pw-wrap"><input type="password" ${attrs}><button type="button" class="pw-toggle" data-act="togglePw" aria-label="Mostrar u ocultar contraseña" title="Mostrar u ocultar contraseña">${EYE_OPEN_SVG}</button></div>`;
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const lower = (s) => String(s || "").trim().toLowerCase();
 const slug = (s) => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
@@ -666,16 +670,16 @@ function loginView() {
           <button class="btn ghost" data-act="demo" data-role="secretaria">🗂️ Secretaría</button>
         </div>
       </div>` : ""}
-    <div class="card" style="max-width:440px;margin:0 auto;text-align:left">
-      <h3 style="margin-bottom:10px">Iniciar sesión</h3>
+    <div class="card login-card">
+      <h3 style="margin-bottom:12px">Iniciar sesión</h3>
       ${lastAuthError ? `<div class="alert" style="border-left-color:var(--bad);background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.4)"><b>Acceso denegado</b><p class="muted" style="margin-top:4px;color:#fecaca">${esc(lastAuthError)}</p></div>` : ""}
       ${lockSec > 0 ? `<div class="alert"><b>Protección activa:</b> demasiados intentos fallidos. Espera ${lockSec}s para volver a intentar.</div>` : ""}
-      <form data-form="loginEmail" class="stack" style="margin-bottom:10px">
+      <form data-form="loginEmail" class="stack" style="margin-bottom:12px">
         <label class="lbl" style="margin:0">Correo institucional
           <input name="email" type="email" required autocomplete="email" placeholder="usuario@colegio.edu.pe">
         </label>
         <label class="lbl" style="margin:0">Contraseña
-          <input name="password" type="password" required autocomplete="current-password" placeholder="••••••••">
+          ${pwInput(`name="password" required autocomplete="current-password" placeholder="••••••••"`)}
         </label>
         <button class="btn big full" type="submit" ${lockSec > 0 ? "disabled" : ""}>Ingresar al portal</button>
       </form>
@@ -700,7 +704,7 @@ function topbar() {
     <div class="sp"></div>
     <span class="badge">${esc(ROLE_LABEL[S.role] || "")}</span>
     <div class="avatar" title="${esc(u.email || u.name)}">${esc((u.name || "U")[0].toUpperCase())}</div>
-    <button class="btn ghost sm" data-act="openSettings" title="Configuración y contraseña">⚙ Config.</button>
+    <button class="btn ghost sm" data-act="openSettings" title="Configuración y contraseña">⚙ <span class="top-lbl">Config.</span></button>
     <button class="btn ghost sm" data-act="logout">Salir</button>
   </header>`;
 }
@@ -1600,11 +1604,11 @@ function dirDocentes() {
           <label class="lbl">Rol<select name="role"><option value="profesor">Profesor</option><option value="secretaria">Secretaría</option>${owner ? `<option value="director">Director</option>` : ""}</select></label>
           <label class="lbl">Horas máx./semana (profesor)<input name="maxHours" type="number" min="1" max="60" value="24"></label>
         </div>
-        ${owner ? `<label class="lbl" style="max-width:340px">Contraseña inicial en Firebase (opcional, mín. 6 car.)<input name="password" type="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"></label>` : ""}
+        ${owner ? `<label class="lbl" style="max-width:340px">Contraseña inicial en Firebase (opcional, mín. 6 car.)${pwInput(`name="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"`)}</label>` : ""}
         <div><span class="muted">Días disponibles (profesor): </span>${DAYS.map((d, i) => `<label class="chk"><input type="checkbox" name="day" value="${i}" checked> ${d}</label>`).join("")}</div>
         <button class="btn" type="submit" style="max-width:220px">Agregar personal</button>
       </form></div>
-    <h3 class="sec">Plantilla</h3>
+    <h3 class="sec">Plantilla (${staff.length})</h3>
     <div class="stack">${staff.map((t) => {
       const editable = t.role !== "director" || owner;
       const load = teacherLoad(t.email);
@@ -1619,7 +1623,10 @@ function dirDocentes() {
           ${t.role === "profesor" ? `<label class="lbl" style="max-width:150px">Horas máx.<input name="maxHours" type="number" min="1" max="60" value="${max}"></label>
           <div style="flex:3"><span class="muted">Días disponibles: </span>${DAYS.map((d, i) => `<label class="chk"><input type="checkbox" name="day" value="${i}" ${avail.includes(i) ? "checked" : ""}> ${d}</label>`).join("")}</div>` : ""}
           <label class="chk"><input type="checkbox" name="active" ${t.active !== false ? "checked" : ""}> Activo</label>
-          <button class="btn sm ghost" type="submit">Guardar</button></div>` : `<p class="muted">Solo el propietario puede modificar a un director.</p>`}
+          <div style="flex:0 0 auto;display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn sm ghost" type="submit">Guardar</button>
+            <button class="btn sm bad" type="button" data-act="delStaff" data-id="${esc(t.id)}">Eliminar</button>
+          </div></div>` : `<p class="muted">Solo el propietario puede modificar o eliminar a un director.</p>`}
       </form></div>`;
     }).join("") || `<div class="empty">Aún no hay personal registrado.</div>`}</div>`;
 }
@@ -1726,7 +1733,7 @@ function dirAlumnos() {
           <label class="lbl">Apoderado<input name="guardian" maxlength="160" placeholder="Nombre y teléfono"></label>
         </div>
         <div class="row" style="align-items:end">
-          ${isOwnerUser() ? `<label class="lbl" style="max-width:340px">Contraseña inicial en Firebase (opcional, mín. 6 car.)<input name="password" type="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"></label>` : ""}
+          ${isOwnerUser() ? `<label class="lbl" style="max-width:340px">Contraseña inicial en Firebase (opcional, mín. 6 car.)${pwInput(`name="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"`)}</label>` : ""}
           <button class="btn" type="submit" style="max-width:220px">Matricular</button>
         </div>
       </form></div>
@@ -1752,7 +1759,7 @@ function dirApoderados() {
         </div>
         <div class="row" style="align-items:end">
           <label class="lbl">Asociar alumno inicial<select name="studentEmail"><option value="">— Seleccionar luego —</option>${opts(activeStudents.map((s) => [lower(s.email), `${s.name} (${s.sectionId})`]), "")}</select></label>
-          ${isOwnerUser() ? `<label class="lbl">Contraseña inicial en Firebase (opcional, mín. 6 car.)<input name="password" type="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"></label>` : ""}
+          ${isOwnerUser() ? `<label class="lbl">Contraseña inicial en Firebase (opcional, mín. 6 car.)${pwInput(`name="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"`)}</label>` : ""}
         </div>
         <button class="btn" type="submit" style="max-width:240px">Registrar Apoderado</button>
       </form>
@@ -1949,8 +1956,8 @@ function dirAjustes() {
         <div class="row" style="align-items:end">
           <label class="lbl">Nombre completo<input name="name" maxlength="120" placeholder="Nombre del usuario"></label>
           <label class="lbl">Correo<input name="email" type="email" required placeholder="usuario@colegio.edu.pe"></label>
-          <label class="lbl">Contraseña (mín. 6 car.)<input name="password" type="password" required minlength="6" placeholder="••••••••"></label>
-          <label class="lbl">Confirmar contraseña<input name="password2" type="password" required minlength="6" placeholder="••••••••"></label>
+          <label class="lbl">Contraseña (mín. 6 car.)${pwInput(`name="password" required minlength="6" placeholder="••••••••"`)}</label>
+          <label class="lbl">Confirmar contraseña${pwInput(`name="password2" required minlength="6" placeholder="••••••••"`)}</label>
         </div>
         <button class="btn" type="submit" style="max-width:260px">Crear cuenta en Firebase</button>
       </form>
@@ -2038,10 +2045,10 @@ const A = {
     $modal.innerHTML = modalSheet("changePassword", "", `<h3>⚙ Configuración de cuenta</h3>
       <p class="muted" style="margin-bottom:4px"><b>${esc(u.name || "Usuario")}</b> · ${esc(u.email || "")} (${esc(ROLE_LABEL[S.role] || "")})</p>
       <p class="muted" style="font-size:.82rem">Para cambiar tu contraseña, verifica <b>2 veces</b> tu contraseña actual y luego escribe la nueva contraseña.</p>
-      <label class="lbl">Contraseña actual (1.ª verificación)<input name="currentPass1" type="password" required autocomplete="current-password" placeholder="Escribe tu contraseña actual"></label>
-      <label class="lbl">Contraseña actual (2.ª verificación)<input name="currentPass2" type="password" required autocomplete="current-password" placeholder="Repite tu contraseña actual"></label>
-      <label class="lbl">Nueva contraseña (mín. 6 caracteres)<input name="newPass1" type="password" required minlength="6" autocomplete="new-password" placeholder="Nueva contraseña"></label>
-      <label class="lbl">Confirmar nueva contraseña<input name="newPass2" type="password" required minlength="6" autocomplete="new-password" placeholder="Repite la nueva contraseña"></label>
+      <label class="lbl">Contraseña actual (1.ª verificación)${pwInput(`name="currentPass1" required autocomplete="current-password" placeholder="Escribe tu contraseña actual"`)}</label>
+      <label class="lbl">Contraseña actual (2.ª verificación)${pwInput(`name="currentPass2" required autocomplete="current-password" placeholder="Repite tu contraseña actual"`)}</label>
+      <label class="lbl">Nueva contraseña (mín. 6 caracteres)${pwInput(`name="newPass1" required minlength="6" autocomplete="new-password" placeholder="Nueva contraseña"`)}</label>
+      <label class="lbl">Confirmar nueva contraseña${pwInput(`name="newPass2" required minlength="6" autocomplete="new-password" placeholder="Repite la nueva contraseña"`)}</label>
       ${modalButtons("Cambiar contraseña")}`);
   },
   retryLoad: async () => {
@@ -2124,6 +2131,32 @@ const A = {
     const s = S.students.find((x) => x.id === d.id);
     if (!s) return;
     try { await data.set("students", s.id, { active: s.active === false }); await logAudit(s.active === false ? "REACTIVATE_STUDENT" : "DEACTIVATE_STUDENT", s.email); } catch (e) { toast(fmtErr(e), "bad"); }
+  },
+  togglePw: (d, e, el) => {
+    const input = el.closest(".pw-wrap")?.querySelector("input");
+    if (!input) return;
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    el.innerHTML = show ? EYE_OFF_SVG : EYE_OPEN_SVG;
+  },
+  delStaff: async (d) => {
+    const t = S.staff.find((x) => x.id === d.id);
+    if (!t) return;
+    if (lower(t.email) === lower(CONFIG.ownerEmail)) return toast("No puedes eliminar al propietario.", "bad");
+    if (t.role === "director" && !isOwnerUser()) return toast("Solo el propietario puede eliminar a un director.", "bad");
+    const tAsgs = S.assignments.filter((a) => lower(a.teacherEmail) === lower(t.email));
+    const msg = tAsgs.length
+      ? `¿Eliminar a ${t.name} (${t.email})? También se quitarán sus ${tAsgs.length} asignación(es) de cursos.`
+      : `¿Eliminar definitivamente el registro de ${t.name} (${t.email})?`;
+    if (!confirm(msg)) return;
+    try {
+      await data.remove("staff", t.id);
+      if (tAsgs.length) {
+        await Promise.all(tAsgs.map((a) => data.remove("assignments", a.id)));
+      }
+      await logAudit("DELETE_STAFF", `${t.name} (${t.email})${tAsgs.length ? ` + ${tAsgs.length} asignaciones` : ""}`);
+      toast(`Registro eliminado: ${t.name}`, "ok");
+    } catch (e) { toast(fmtErr(e), "bad"); }
   },
   delStudent: async (d) => {
     const s = S.students.find((x) => x.id === d.id);
