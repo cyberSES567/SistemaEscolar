@@ -83,8 +83,8 @@ export const CONFIG = {
   cloudinary: {
     cloudName: "awzutojp",
     folder: "tareas",
-    apiKey: "", // Opcional si se usa uploadPreset; en cargas firmadas lo provee getCloudinarySignature
-    uploadPreset: "", // Si usas preset sin firma, indícalo aquí; si no, usa la Cloud Function firmada
+    apiKey: "994776157932819",
+    uploadPreset: "tareas",
     signFunctionName: "getCloudinarySignature",
     deleteFunctionName: "deleteCloudinaryAsset",
   },

@@ -30,11 +30,11 @@ function signParams(params, apiSecret) {
 
 async function assertVerifiedUser(req) {
   const t = req.auth && req.auth.token;
-  if (!t || t.email_verified !== true || !t.email) {
-    throw new HttpsError("unauthenticated", "Debes iniciar sesión con un correo verificado.");
+  if (!t || !t.email) {
+    throw new HttpsError("unauthenticated", "Debes iniciar sesión con tu cuenta.");
   }
   const email = String(t.email).toLowerCase();
-  if (email === OWNER_EMAIL && t.firebase && t.firebase.sign_in_provider === "google.com") {
+  if (email === OWNER_EMAIL) {
     return { email, role: "director", uid: req.auth.uid };
   }
   const staffSnap = await db.collection("staff").doc(email).get();

@@ -62,11 +62,12 @@ const AUTH_ERRORS = {
   "auth/wrong-password": "Correo o contraseña incorrectos.",
   "auth/user-not-found": "No existe una cuenta con ese correo.",
   "auth/invalid-email": "El correo no es válido.",
-  "auth/email-already-in-use": "Ese correo ya está registrado. Inicia sesión.",
+  "auth/email-already-in-use": "Ese correo ya está registrado en Firebase.",
   "auth/weak-password": "La contraseña es muy débil (mínimo 6 caracteres).",
   "auth/too-many-requests": "Demasiados intentos. Espera unos minutos.",
-  "auth/popup-closed-by-user": "Cerraste la ventana de Google antes de terminar.",
+  "auth/requires-recent-login": "Por seguridad, vuelve a iniciar sesión e inténtalo de nuevo.",
   "auth/network-request-failed": "Sin conexión. Revisa tu internet.",
+  "auth/operation-not-allowed": "El método de correo y contraseña no está habilitado en Firebase.",
 };
 function fmtErr(e) {
   const code = e?.code || "";
@@ -280,8 +281,8 @@ function errBanner() {
   if (!S.errCols.length) return "";
   const d = S.diag && !S.diag.pending ? S.diag : null;
   return `<div class="alert"><b>No se pudieron leer datos de Firebase</b> (${S.errCols.map(esc).join(", ")}).
-    <p class="muted" style="margin:6px 0">${d ? `Sesión que ve Firebase: <b>${esc(d.email || "—")}</b> · correo verificado: <b>${d.verified ? "sí" : "NO"}</b> · acceso: <b>${esc(d.provider || "—")}</b>.` : "Revisando la sesión…"}</p>
-    <p class="muted">Causas más comunes: (1) las reglas de <b>Firestore</b> no están publicadas o se pegó otro archivo (la primera línea de servicio debe decir <code>service cloud.firestore</code>, no <code>firebase.storage</code>); (2) el correo no está verificado; (3) el propietario no entró con Google.</p>
+    <p class="muted" style="margin:6px 0">${d ? `Sesión que ve Firebase: <b>${esc(d.email || "—")}</b> · acceso: <b>${esc(d.provider || "—")}</b>.` : "Revisando la sesión…"}</p>
+    <p class="muted">Causas más comunes: (1) las reglas actualizadas de <b>Firestore</b> (<code>firerules.json</code>) aún no están publicadas en la consola de Firebase (la primera línea de servicio debe decir <code>service cloud.firestore</code>); (2) la cuenta no tiene un rol activo en la base de datos.</p>
     <button class="btn sm" data-act="retryLoad" style="margin-top:8px">Reintentar</button></div>`;
 }
 
@@ -437,11 +438,6 @@ async function handleUser(u) {
   resetState();
   S.user = u;
   if (!u) { S.loading = false; scheduleRender(); return; }
-  if (!u.verified) {
-    await rejectUnauthorizedUser("Tu correo no está verificado.");
-    return;
-  }
-
   S.loading = true;
   scheduleRender();
   resetIdleTimer();
@@ -452,11 +448,6 @@ async function handleUser(u) {
     enterRole(u.demoRole, u);
     S.loading = false;
     scheduleRender();
-    return;
-  }
-
-  if (!u.google && !isDevMode()) {
-    await rejectUnauthorizedUser("Solo se permite el ingreso con cuenta Google autorizada.");
     return;
   }
 
@@ -679,8 +670,16 @@ function loginView() {
       <h3 style="margin-bottom:10px">Iniciar sesión</h3>
       ${lastAuthError ? `<div class="alert" style="border-left-color:var(--bad);background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.4)"><b>Acceso denegado</b><p class="muted" style="margin-top:4px;color:#fecaca">${esc(lastAuthError)}</p></div>` : ""}
       ${lockSec > 0 ? `<div class="alert"><b>Protección activa:</b> demasiados intentos fallidos. Espera ${lockSec}s para volver a intentar.</div>` : ""}
-      <button class="btn big gbtn full" data-act="${dev ? "openGoogleSim" : "login"}" ${lockSec > 0 ? "disabled" : ""} style="margin-bottom:10px"><i>G</i> Continuar con Google</button>
-      <p class="muted" style="font-size:.8rem;text-align:center">Solo pueden ingresar cuentas Gmail previamente registradas por Dirección (alumnos, apoderados, docentes y personal).</p>
+      <form data-form="loginEmail" class="stack" style="margin-bottom:10px">
+        <label class="lbl" style="margin:0">Correo institucional
+          <input name="email" type="email" required autocomplete="email" placeholder="usuario@colegio.edu.pe">
+        </label>
+        <label class="lbl" style="margin:0">Contraseña
+          <input name="password" type="password" required autocomplete="current-password" placeholder="••••••••">
+        </label>
+        <button class="btn big full" type="submit" ${lockSec > 0 ? "disabled" : ""}>Ingresar al portal</button>
+      </form>
+      <p class="muted" style="font-size:.8rem;text-align:center">Ingresa con el correo y la contraseña creados por Dirección en Firebase. Si no tienes acceso, solicítalo al administrador.</p>
     </div>
   </section>`;
 }
@@ -701,6 +700,7 @@ function topbar() {
     <div class="sp"></div>
     <span class="badge">${esc(ROLE_LABEL[S.role] || "")}</span>
     <div class="avatar" title="${esc(u.email || u.name)}">${esc((u.name || "U")[0].toUpperCase())}</div>
+    <button class="btn ghost sm" data-act="openSettings" title="Configuración y contraseña">⚙ Config.</button>
     <button class="btn ghost sm" data-act="logout">Salir</button>
   </header>`;
 }
@@ -1237,6 +1237,15 @@ function profEvaluaciones() {
     return `<span class="chip ${cls}">${esc(st)}</span>`;
   };
 
+  const sectionStudents = S.students.filter((st) => st.sectionId === a.sectionId && st.active !== false);
+  const evalGrades = (ev) => {
+    const evSlug = slug(ev.title);
+    return S.grades.filter((g) =>
+      g.evalId === ev.id ||
+      (g.sectionId === ev.sectionId && g.courseId === ev.courseId && g.period === ev.period && slug(g.evalName || "") === evSlug)
+    );
+  };
+
   return `
     <div class="row" style="align-items:center;margin-bottom:12px">
       <h2>Evaluaciones — ${esc(a.courseName)} (${esc(a.sectionId)})</h2>
@@ -1248,13 +1257,18 @@ function profEvaluaciones() {
       <label class="lbl" style="max-width:220px">Tipo<select data-change="profEvalType"><option value="all" ${typeF === "all" ? "selected" : ""}>Todos los tipos</option>${opts(CONFIG.evalCategories.map((c) => [c, c]), typeF)}</select></label>
     </div>
     <div class="stack">
-      ${list.map((ev) => `<div class="card">
+      ${list.map((ev) => {
+        const gRows = evalGrades(ev);
+        const classAvg = gRows.length ? avg(gRows.map((g) => g.score)) : (ev.classAverage ?? null);
+        const b = gradeBand(classAvg);
+        return `<div class="card">
         <div class="row" style="align-items:center">
           <div>
             ${statusChip(ev.status || "publicada")}
             <span class="chip blue">${esc(ev.evalType)}</span>
             <span class="chip">${esc(ev.period)}</span>
             ${ev.weight ? `<span class="chip">${ev.weight}%</span>` : ""}
+            ${gRows.length ? `<span class="chip ${b.cls}">Promedio: ${classAvg}/20 (${gRows.length}/${sectionStudents.length})</span>` : `<span class="chip">Sin calificar (0/${sectionStudents.length})</span>`}
             <h3 style="margin-top:6px">${esc(ev.title)}</h3>
             <p class="muted">${esc(ev.description || "Sin instrucciones adicionales.")}</p>
             <p class="muted" style="font-size:.76rem;margin-top:4px">
@@ -1263,12 +1277,17 @@ function profEvaluaciones() {
             ${renderAttachments(ev.attachments)}
           </div>
           <div style="text-align:right;flex:0 0 auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-            ${ev.status !== "publicada" ? `<button class="btn sm ok" data-act="setEvalStatus" data-id="${esc(ev.id)}" data-status="publicada">Publicar</button>` : `<button class="btn sm ghost" data-act="setEvalStatus" data-id="${esc(ev.id)}" data-status="cerrada">Cerrar</button>`}
+            ${ev.status !== "cerrada"
+              ? `<button class="btn sm ok" data-act="openCloseGradeEval" data-id="${esc(ev.id)}">Cerrar y calificar</button>`
+              : `<button class="btn sm" data-act="openCloseGradeEval" data-id="${esc(ev.id)}">Ver / Editar notas</button>`}
+            ${ev.status === "borrador" ? `<button class="btn sm ghost" data-act="setEvalStatus" data-id="${esc(ev.id)}" data-status="publicada">Publicar</button>` : ""}
+            ${ev.status === "cerrada" ? `<button class="btn sm ghost" data-act="setEvalStatus" data-id="${esc(ev.id)}" data-status="publicada">Reabrir</button>` : ""}
             <button class="btn sm ghost" data-act="openEditEval" data-id="${esc(ev.id)}">Editar</button>
             <button class="btn sm bad" data-act="delEval" data-id="${esc(ev.id)}">Eliminar</button>
           </div>
         </div>
-      </div>`).join("") || `<div class="empty">No hay evaluaciones registradas para estos filtros.</div>`}
+      </div>`;
+      }).join("") || `<div class="empty">No hay evaluaciones registradas para estos filtros.</div>`}
     </div>`;
 }
 
@@ -1577,10 +1596,11 @@ function dirDocentes() {
       <form data-form="addStaff" class="stack" style="margin-top:8px">
         <div class="row" style="align-items:end">
           <label class="lbl">Nombre completo<input name="name" required maxlength="120" placeholder="Prof. Nombre Apellido"></label>
-          <label class="lbl">Correo (el mismo con el que ingresará)<input name="email" type="email" required placeholder="docente@gmail.com"></label>
+          <label class="lbl">Correo (el mismo con el que ingresará)<input name="email" type="email" required placeholder="docente@colegio.edu.pe"></label>
           <label class="lbl">Rol<select name="role"><option value="profesor">Profesor</option><option value="secretaria">Secretaría</option>${owner ? `<option value="director">Director</option>` : ""}</select></label>
           <label class="lbl">Horas máx./semana (profesor)<input name="maxHours" type="number" min="1" max="60" value="24"></label>
         </div>
+        ${owner ? `<label class="lbl" style="max-width:340px">Contraseña inicial en Firebase (opcional, mín. 6 car.)<input name="password" type="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"></label>` : ""}
         <div><span class="muted">Días disponibles (profesor): </span>${DAYS.map((d, i) => `<label class="chk"><input type="checkbox" name="day" value="${i}" checked> ${d}</label>`).join("")}</div>
         <button class="btn" type="submit" style="max-width:220px">Agregar personal</button>
       </form></div>
@@ -1698,12 +1718,17 @@ function dirAlumnos() {
     <h2>Matrículas</h2>
     ${secs.length ? "" : `<div class="alert" style="margin-top:12px">No hay secciones. Un director debe crearlas en la pestaña <b>Colegio</b>.</div>`}
     <div class="card" style="margin:12px 0"><h3>Matricular nuevo estudiante</h3>
-      <form data-form="enrollStudent" class="row" style="align-items:end;margin-top:8px">
-        <label class="lbl">Nombre completo<input name="name" required maxlength="120" placeholder="Apellidos y Nombres"></label>
-        <label class="lbl">Correo del alumno (con el que ingresará)<input name="email" type="email" required placeholder="alumno@gmail.com"></label>
-        <label class="lbl">Sección<select name="sectionId" required>${opts(secs.map((s) => [s.id, s.id]), "")}</select></label>
-        <label class="lbl">Apoderado<input name="guardian" maxlength="160" placeholder="Nombre y teléfono"></label>
-        <button class="btn" type="submit">Matricular</button>
+      <form data-form="enrollStudent" class="stack" style="margin-top:8px">
+        <div class="row" style="align-items:end">
+          <label class="lbl">Nombre completo<input name="name" required maxlength="120" placeholder="Apellidos y Nombres"></label>
+          <label class="lbl">Correo del alumno (con el que ingresará)<input name="email" type="email" required placeholder="alumno@colegio.edu.pe"></label>
+          <label class="lbl">Sección<select name="sectionId" required>${opts(secs.map((s) => [s.id, s.id]), "")}</select></label>
+          <label class="lbl">Apoderado<input name="guardian" maxlength="160" placeholder="Nombre y teléfono"></label>
+        </div>
+        <div class="row" style="align-items:end">
+          ${isOwnerUser() ? `<label class="lbl" style="max-width:340px">Contraseña inicial en Firebase (opcional, mín. 6 car.)<input name="password" type="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"></label>` : ""}
+          <button class="btn" type="submit" style="max-width:220px">Matricular</button>
+        </div>
       </form></div>
     <div class="row" style="align-items:center;margin:8px 0"><h3>Estudiantes (${S.students.length})</h3>
       <select data-change="studFilter" style="max-width:200px"><option value="">Todas las secciones</option>${opts(secs.map((s) => [s.id, `Sección ${s.id}`]), S.studFilter)}</select></div>
@@ -1715,17 +1740,20 @@ function dirApoderados() {
   const parents = [...S.parents].sort(byName);
   return `
     <h2>Gestión de Apoderados</h2>
-    <p class="muted" style="margin:4px 0 12px">Registra a los padres o apoderados con su correo Gmail y asócialos a sus estudiantes para que vean notas, asistencia, tareas, horarios, tutor y comunicados.</p>
+    <p class="muted" style="margin:4px 0 12px">Registra a los padres o apoderados con su correo y asócialos a sus estudiantes para que vean notas, asistencia, tareas, horarios, tutor y comunicados.</p>
     <div class="card" style="margin:12px 0">
       <h3>Registrar nuevo apoderado</h3>
       <form data-form="addParent" class="stack" style="margin-top:8px">
         <div class="row" style="align-items:end">
           <label class="lbl">Nombre completo<input name="name" required maxlength="120" placeholder="Nombre y Apellidos"></label>
-          <label class="lbl">Correo Gmail (con el que ingresará)<input name="email" type="email" required placeholder="apoderado@gmail.com"></label>
+          <label class="lbl">Correo (con el que ingresará)<input name="email" type="email" required placeholder="apoderado@colegio.edu.pe"></label>
           <label class="lbl">Teléfono<input name="phone" maxlength="30" placeholder="987654321"></label>
           <label class="lbl">Parentesco<select name="relationship"><option value="Madre">Madre</option><option value="Padre">Padre</option><option value="Apoderado">Apoderado</option><option value="Tutor legal">Tutor legal</option></select></label>
         </div>
-        <label class="lbl">Asociar alumno inicial<select name="studentEmail"><option value="">— Seleccionar luego —</option>${opts(activeStudents.map((s) => [lower(s.email), `${s.name} (${s.sectionId})`]), "")}</select></label>
+        <div class="row" style="align-items:end">
+          <label class="lbl">Asociar alumno inicial<select name="studentEmail"><option value="">— Seleccionar luego —</option>${opts(activeStudents.map((s) => [lower(s.email), `${s.name} (${s.sectionId})`]), "")}</select></label>
+          ${isOwnerUser() ? `<label class="lbl">Contraseña inicial en Firebase (opcional, mín. 6 car.)<input name="password" type="password" minlength="6" placeholder="Dejar vacío si ya existe en Firebase"></label>` : ""}
+        </div>
         <button class="btn" type="submit" style="max-width:240px">Registrar Apoderado</button>
       </form>
     </div>
@@ -1911,8 +1939,22 @@ function dirAcademico() {
 
 function dirAjustes() {
   const strict = strictOn();
+  const owner = isOwnerUser();
   return `
     <h2>Ajustes institucionales</h2>
+    ${owner ? `<div class="card" style="margin:12px 0;border-color:rgba(201,169,106,.45)">
+      <h3>👑 Crear acceso en Firebase (Correo y Contraseña)</h3>
+      <p class="muted" style="margin:4px 0 10px">Solo disponible para el dueño (<code>${esc(CONFIG.ownerEmail)}</code>). Crea una cuenta de correo y contraseña directamente en Firebase Authentication sin cerrar tu sesión.</p>
+      <form data-form="ownerCreateAccount" class="stack">
+        <div class="row" style="align-items:end">
+          <label class="lbl">Nombre completo<input name="name" maxlength="120" placeholder="Nombre del usuario"></label>
+          <label class="lbl">Correo<input name="email" type="email" required placeholder="usuario@colegio.edu.pe"></label>
+          <label class="lbl">Contraseña (mín. 6 car.)<input name="password" type="password" required minlength="6" placeholder="••••••••"></label>
+          <label class="lbl">Confirmar contraseña<input name="password2" type="password" required minlength="6" placeholder="••••••••"></label>
+        </div>
+        <button class="btn" type="submit" style="max-width:260px">Crear cuenta en Firebase</button>
+      </form>
+    </div>` : ""}
     <div class="card" style="margin:12px 0"><div class="row" style="align-items:center">
       <div><b>Periodo académico activo</b><p class="muted">Se usa por defecto al registrar notas y conducta.</p></div>
       <select data-change="setPeriod" style="max-width:220px">${opts(CONFIG.periods.map((p) => [p.id, p.name]), activePeriod())}</select></div></div>
@@ -1991,6 +2033,17 @@ const A = {
       ${modalButtons("Verificar e ingresar")}`);
   },
   logout: () => { clearTimeout(idleTimer); data.logout(); toast("Sesión cerrada"); },
+  openSettings: () => {
+    const u = S.user || {};
+    $modal.innerHTML = modalSheet("changePassword", "", `<h3>⚙ Configuración de cuenta</h3>
+      <p class="muted" style="margin-bottom:4px"><b>${esc(u.name || "Usuario")}</b> · ${esc(u.email || "")} (${esc(ROLE_LABEL[S.role] || "")})</p>
+      <p class="muted" style="font-size:.82rem">Para cambiar tu contraseña, verifica <b>2 veces</b> tu contraseña actual y luego escribe la nueva contraseña.</p>
+      <label class="lbl">Contraseña actual (1.ª verificación)<input name="currentPass1" type="password" required autocomplete="current-password" placeholder="Escribe tu contraseña actual"></label>
+      <label class="lbl">Contraseña actual (2.ª verificación)<input name="currentPass2" type="password" required autocomplete="current-password" placeholder="Repite tu contraseña actual"></label>
+      <label class="lbl">Nueva contraseña (mín. 6 caracteres)<input name="newPass1" type="password" required minlength="6" autocomplete="new-password" placeholder="Nueva contraseña"></label>
+      <label class="lbl">Confirmar nueva contraseña<input name="newPass2" type="password" required minlength="6" autocomplete="new-password" placeholder="Repite la nueva contraseña"></label>
+      ${modalButtons("Cambiar contraseña")}`);
+  },
   retryLoad: async () => {
     try { const u = await data.refreshUser(); handleUser(u); } catch (e) { toast(fmtErr(e), "bad"); }
   },
@@ -2208,6 +2261,42 @@ const A = {
       </div>
       <label class="lbl">Agregar más archivos (JPG, PNG, PDF, DOC, DOCX)<input name="files" type="file" multiple accept=".pdf,.doc,.docx,image/jpeg,image/png,image/webp"></label>
       ${modalButtons("Actualizar Evaluación")}`);
+  },
+  openCloseGradeEval: (d) => {
+    const ev = S.evaluations.find((x) => x.id === d.id);
+    if (!ev) return toast("Evaluación no encontrada.", "bad");
+    const students = S.students.filter((s) => s.sectionId === ev.sectionId && s.active !== false).sort(byName);
+    const evSlug = slug(ev.title);
+    const existingFor = (email) => S.grades.find((g) =>
+      lower(g.studentEmail) === lower(email) && (
+        g.evalId === ev.id ||
+        (g.sectionId === ev.sectionId && g.courseId === ev.courseId && g.period === ev.period && slug(g.evalName || "") === evSlug)
+      )
+    );
+    const initialScores = students.map((st) => existingFor(st.email)?.score).filter((v) => v !== undefined && v !== null && v !== "");
+    const initialAvg = avg(initialScores);
+    const alreadyClosed = ev.status === "cerrada";
+
+    $modal.innerHTML = `<div class="backdrop" data-act="backdrop"><form class="sheet" style="max-width:720px;max-height:90dvh;overflow-y:auto" data-form="closeAndGradeEval" data-id="${esc(ev.id)}">
+      <h3>${alreadyClosed ? "Calificaciones del examen" : "Cerrar y calificar evaluación"}</h3>
+      <p class="muted"><b>${esc(ev.title)}</b> · ${esc(ev.courseName)} (${esc(ev.sectionId)}) · <span class="chip blue">${esc(ev.evalType)}</span> <span class="chip">${esc(ev.period)}</span></p>
+      <div class="alert soft" style="margin:6px 0;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <span>Las notas (escala 0–20) se guardan en el registro oficial y actualizan el <b>promedio</b> de cada alumno automáticamente.</span>
+        <span class="chip ok" id="evalAvgPreview">Promedio: ${initialAvg !== null ? `${initialAvg} / 20` : "—"}</span>
+      </div>
+      ${students.length ? `<div class="tbl-wrap"><table><thead><tr><th>Alumno</th><th style="width:120px">Nota (0–20)</th><th>Comentario</th></tr></thead><tbody>
+        ${students.map((st) => {
+          const ex = existingFor(st.email);
+          return `<tr>
+            <td><b>${esc(st.name)}</b><div class="muted" style="font-size:.75rem">${esc(st.email)}</div></td>
+            <td><input class="eval-score-input" name="s:${esc(lower(st.email))}" type="number" min="0" max="20" step="0.5" value="${ex ? esc(ex.score) : ""}" placeholder="0–20"></td>
+            <td><input name="c:${esc(lower(st.email))}" maxlength="500" value="${ex ? esc(ex.comment || "") : ""}" placeholder="Opcional"></td>
+          </tr>`;
+        }).join("")}
+      </tbody></table></div>` : `<div class="empty">No hay alumnos activos en la sección ${esc(ev.sectionId)}.</div>`}
+      <label class="chk" style="margin-top:4px"><input type="checkbox" name="closeEval" ${alreadyClosed ? "checked" : "checked"}> Cerrar evaluación al guardar las notas</label>
+      ${modalButtons(alreadyClosed ? "Guardar calificaciones" : "Guardar notas y cerrar")}
+    </form></div>`;
   },
   setEvalStatus: async (d) => {
     const ev = S.evaluations.find((x) => x.id === d.id);
@@ -2573,6 +2662,52 @@ document.addEventListener("change", (e) => {
 
 /* ====================== formularios ====================== */
 const F = {
+  loginEmail: async (fd) => {
+    const lockSec = checkAuthLock();
+    if (lockSec > 0) throw new Error(`Demasiados intentos fallidos. Espera ${lockSec}s.`);
+    const email = lower(fd.get("email"));
+    const pass = String(fd.get("password") || "");
+    if (!email || !/.+@.+\..+/.test(email)) throw new Error("Ingresa un correo válido.");
+    if (!pass) throw new Error("Ingresa tu contraseña.");
+    try {
+      await data.loginEmail(email, pass);
+      clearAuthFail();
+    } catch (err) {
+      recordAuthFail();
+      throw err;
+    }
+  },
+  ownerCreateAccount: async (fd, form) => {
+    if (!isOwnerUser()) throw new Error("Solo el propietario puede crear cuentas de acceso.");
+    const email = lower(fd.get("email"));
+    const name = String(fd.get("name") || "").trim();
+    const p1 = String(fd.get("password") || "");
+    const p2 = String(fd.get("password2") || "");
+    if (!email || !/.+@.+\..+/.test(email)) throw new Error("Ingresa un correo válido.");
+    if (p1.length < 6) throw new Error("La contraseña debe tener al menos 6 caracteres.");
+    if (p1 !== p2) throw new Error("Las contraseñas no coinciden.");
+    await data.createUserAccount(email, p1, name);
+    await logAudit("CREATE_AUTH_ACCOUNT", email);
+    resetForm(form);
+    toast(`Cuenta creada en Firebase: ${email}`, "ok");
+  },
+  changePassword: async (fd) => {
+    const c1 = String(fd.get("currentPass1") || "");
+    const c2 = String(fd.get("currentPass2") || "");
+    const n1 = String(fd.get("newPass1") || "");
+    const n2 = String(fd.get("newPass2") || "");
+    if (!c1 || !c2) throw new Error("Debes escribir tu contraseña actual 2 veces.");
+    if (c1 !== c2) throw new Error("Las dos verificaciones de tu contraseña actual no coinciden.");
+    if (n1.length < 6) throw new Error("La nueva contraseña debe tener al menos 6 caracteres.");
+    if (n1 !== n2) throw new Error("La nueva contraseña y su confirmación no coinciden.");
+    if (n1 === c1) throw new Error("La nueva contraseña debe ser diferente a la actual.");
+    await data.changePassword(c1, n1);
+    if (["director", "secretaria", "profesor"].includes(S.role)) {
+      await logAudit("CHANGE_PASSWORD", myEmail());
+    }
+    closeModal();
+    toast("Contraseña actualizada correctamente.", "ok");
+  },
   googleSimAuth: async (fd) => {
     const email = lower(fd.get("email"));
     if (!email || !/.+@.+\..+/.test(email)) throw new Error("Ingresa un correo Gmail válido.");
@@ -2634,9 +2769,14 @@ const F = {
       if (!Number.isInteger(maxHours) || maxHours < 1 || maxHours > 60) throw new Error("Las horas máximas deben estar entre 1 y 60.");
       Object.assign(payload, { availability: days, maxHours });
     }
+    const pass = String(fd.get("password") || "");
+    if (pass && isOwnerUser()) {
+      if (pass.length < 6) throw new Error("La contraseña inicial debe tener al menos 6 caracteres.");
+      await data.createUserAccount(email, pass, payload.name);
+    }
     await data.set("staff", email, payload);
-    await logAudit("ADD_STAFF", `${payload.name} (${role})`);
-    resetForm(form); toast("Personal agregado correctamente", "ok");
+    await logAudit("ADD_STAFF", `${payload.name} (${role})${pass ? " [acceso Firebase creado]" : ""}`);
+    resetForm(form); toast(pass ? "Personal agregado y cuenta creada en Firebase" : "Personal agregado correctamente", "ok");
   },
   saveStaff: async (fd, form) => {
     const t = S.staff.find((x) => x.id === form.dataset.id);
@@ -2707,13 +2847,18 @@ const F = {
     if (S.students.some((s) => lower(s.email) === email)) throw new Error("Ya existe un estudiante con ese correo.");
     const nums = S.students.filter((s) => s.sectionId === secId).map((s) => Number(String(s.code || "").split("-").pop()) || 0);
     const next = Math.max(0, ...nums) + 1;
+    const pass = String(fd.get("password") || "");
+    if (pass && isOwnerUser()) {
+      if (pass.length < 6) throw new Error("La contraseña inicial debe tener al menos 6 caracteres.");
+      await data.createUserAccount(email, pass, String(fd.get("name")).trim());
+    }
     await data.set("students", email, {
       email, name: String(fd.get("name")).trim(), gradeId: sec.gradeId, section: sec.section, sectionId: secId,
       guardian: String(fd.get("guardian") || "").trim(), code: `${S.schoolSettings.academicYear || CONFIG.academicYear}-${secId}-${String(next).padStart(2, "0")}`,
       active: true, createdAt: data.stamp(),
     });
-    await logAudit("ENROLL_STUDENT", `${fd.get("name")} -> ${secId}`);
-    resetForm(form); toast("Estudiante matriculado", "ok");
+    await logAudit("ENROLL_STUDENT", `${fd.get("name")} -> ${secId}${pass ? " [acceso Firebase creado]" : ""}`);
+    resetForm(form); toast(pass ? "Estudiante matriculado y cuenta creada en Firebase" : "Estudiante matriculado", "ok");
   },
   addParent: async (fd, form) => {
     const email = lower(fd.get("email"));
@@ -2723,6 +2868,11 @@ const F = {
     if (S.parents.some((p) => lower(p.email) === email)) throw new Error("Ya existe un apoderado registrado con ese correo.");
     const stuEmail = lower(fd.get("studentEmail"));
     const studentEmails = stuEmail ? [stuEmail] : [];
+    const pass = String(fd.get("password") || "");
+    if (pass && isOwnerUser()) {
+      if (pass.length < 6) throw new Error("La contraseña inicial debe tener al menos 6 caracteres.");
+      await data.createUserAccount(email, pass, name);
+    }
     await data.set("parents", email, {
       email,
       name,
@@ -2732,9 +2882,9 @@ const F = {
       active: true,
       createdAt: data.stamp(),
     });
-    await logAudit("ADD_PARENT", `${name} (${email})${stuEmail ? ` -> ${stuEmail}` : ""}`);
+    await logAudit("ADD_PARENT", `${name} (${email})${stuEmail ? ` -> ${stuEmail}` : ""}${pass ? " [acceso Firebase creado]" : ""}`);
     resetForm(form);
-    toast("Apoderado registrado correctamente", "ok");
+    toast(pass ? "Apoderado registrado y cuenta creada en Firebase" : "Apoderado registrado correctamente", "ok");
   },
   linkParentStudent: async (fd, form) => {
     const p = S.parents.find((x) => x.id === form.dataset.id);
@@ -2757,6 +2907,62 @@ const F = {
       title: fd.get("title"), description: fd.get("description"), published: true, createdBy: myEmail(), createdAt: data.stamp(),
     });
     closeModal(); toast("Módulo publicado", "ok");
+  },
+  closeAndGradeEval: async (fd, form) => {
+    const ev = S.evaluations.find((x) => x.id === form.dataset.id);
+    if (!ev) throw new Error("Evaluación no encontrada.");
+    const closeEval = fd.get("closeEval") === "on";
+    const evalSlug = slug(ev.title);
+    const jobs = [];
+    for (const [k, v] of fd.entries()) {
+      if (!k.startsWith("s:") || String(v).trim() === "") continue;
+      const email = lower(k.slice(2));
+      const chk = validateGradeWrite({
+        actorRole: S.role, actorEmail: myEmail(), sectionId: ev.sectionId, courseId: ev.courseId,
+        studentEmail: email, score: v, period: ev.period, assignments: S.assignments, staff: S.staff, students: S.students,
+      });
+      if (!chk.ok) throw new Error(chk.error);
+      const st = S.students.find((x) => lower(x.email) === email);
+      if (!st) continue;
+      jobs.push({
+        id: `${ev.period}_${ev.courseId}_${evalSlug}_${email}`,
+        st,
+        score: chk.score,
+        comment: String(fd.get(`c:${email}`) || "").trim(),
+      });
+    }
+    if (!jobs.length && !closeEval) throw new Error("Ingresa al menos una calificación.");
+    await Promise.all(jobs.map((j) => data.set("grades", j.id, {
+      evalId: ev.id,
+      studentEmail: lower(j.st.email),
+      studentName: j.st.name,
+      sectionId: ev.sectionId,
+      courseId: ev.courseId,
+      courseName: ev.courseName,
+      period: ev.period,
+      evalName: ev.title,
+      category: ev.evalType,
+      categoryKey: ev.categoryKey || mapCategoryToWeightKey(ev.evalType),
+      score: j.score,
+      comment: j.comment,
+      teacherEmail: myEmail(),
+      teacherName: S.user.name,
+      createdAt: data.stamp(),
+      updatedAt: data.stamp(),
+      updatedBy: myEmail(),
+    })));
+    const classAverage = jobs.length ? avg(jobs.map((j) => j.score)) : (ev.classAverage ?? null);
+    await data.set("evaluations", ev.id, {
+      ...(closeEval ? { status: "cerrada", closedAt: data.stamp() } : {}),
+      gradedCount: jobs.length,
+      classAverage,
+      updatedAt: data.stamp(),
+    });
+    await logAudit(closeEval ? "CLOSE_AND_GRADE_EVAL" : "GRADE_EVAL", `${ev.title} (${ev.sectionId}): ${jobs.length} nota(s), prom. ${classAverage ?? "—"}`);
+    closeModal();
+    toast(closeEval
+      ? `Evaluación cerrada: ${jobs.length} nota(s) guardada(s)${classAverage !== null ? ` · Promedio ${classAverage}/20` : ""}`
+      : `${jobs.length} calificación(es) guardada(s)`, "ok");
   },
   saveEval: async (fd, form) => {
     const a = myAsg().find((x) => x.id === fd.get("asgId"));
@@ -3041,6 +3247,20 @@ const F = {
     toast(`${type} publicado correctamente`, "ok");
   },
 };
+
+document.addEventListener("input", (e) => {
+  if (!e.target.classList?.contains("eval-score-input")) return;
+  const form = e.target.closest("form[data-form='closeAndGradeEval']");
+  const preview = form?.querySelector("#evalAvgPreview");
+  if (!preview) return;
+  const vals = [...form.querySelectorAll(".eval-score-input")]
+    .map((el) => el.value.trim())
+    .filter((v) => v !== "")
+    .map(Number)
+    .filter((n) => !Number.isNaN(n) && n >= 0 && n <= 20);
+  const a = avg(vals);
+  preview.textContent = `Promedio: ${a !== null ? `${a} / 20 (${vals.length})` : "—"}`;
+});
 
 document.addEventListener("submit", async (e) => {
   const form = e.target.closest("[data-form]");

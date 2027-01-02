@@ -5,14 +5,12 @@ service firebase.storage {
   match /b/{bucket}/o {
 
     function verified() {
-      return request.auth != null && request.auth.token.email_verified == true;
+      return request.auth != null && request.auth.token.get('email', '') != '';
     }
     function myEmail() { return request.auth.token.email.lower(); }
 
     function isOwner() {
-      return verified()
-        && myEmail() == 'adminnegocio1923@gmail.com'
-        && request.auth.token.firebase.sign_in_provider == 'google.com';
+      return verified() && myEmail() == 'adminnegocio1923@gmail.com';
     }
 
     function staffPath() { return /databases/(default)/documents/staff/$(myEmail()); }

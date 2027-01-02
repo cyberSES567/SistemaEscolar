@@ -214,9 +214,39 @@ const devImpl = {
   },
   async login() { await this.loginDemo("director"); },
   async logout() { this._setUser(null); },
-  async loginEmail() { throw new Error("El ingreso con contraseña ha sido deshabilitado por seguridad. Usa Google."); },
+  async loginEmail(email, pass) {
+    const clean = String(email || "").trim().toLowerCase();
+    const accounts = JSON.parse(localStorage.getItem("portal_dev_accounts") || "{}");
+    const known = accounts[clean];
+    if (known && known.pass !== pass) {
+      throw new Error("Correo o contraseña incorrectos.");
+    }
+    this._setUser({ uid: "dev-" + clean, email: clean, name: known?.name || clean.split("@")[0], verified: true, google: false });
+  },
+  async createUserAccount(email, pass, name) {
+    const clean = String(email || "").trim().toLowerCase();
+    if (!clean || !/.+@.+\..+/.test(clean)) throw new Error("Ingresa un correo válido.");
+    if (!pass || String(pass).length < 6) throw new Error("La contraseña debe tener al menos 6 caracteres.");
+    const accounts = JSON.parse(localStorage.getItem("portal_dev_accounts") || "{}");
+    if (accounts[clean]) throw new Error("Ese correo ya tiene una cuenta registrada.");
+    accounts[clean] = { pass: String(pass), name: String(name || clean.split("@")[0]).trim() };
+    localStorage.setItem("portal_dev_accounts", JSON.stringify(accounts));
+    return { uid: "dev-" + clean, email: clean };
+  },
+  async changePassword(currentPass, newPass) {
+    if (!this._user) throw new Error("No hay sesión activa.");
+    const clean = String(this._user.email || "").toLowerCase();
+    const accounts = JSON.parse(localStorage.getItem("portal_dev_accounts") || "{}");
+    if (accounts[clean] && accounts[clean].pass !== currentPass) {
+      throw new Error("La contraseña actual es incorrecta.");
+    }
+    if (!newPass || String(newPass).length < 6) throw new Error("La nueva contraseña debe tener al menos 6 caracteres.");
+    accounts[clean] = { ...(accounts[clean] || { name: this._user.name }), pass: String(newPass) };
+    localStorage.setItem("portal_dev_accounts", JSON.stringify(accounts));
+    return true;
+  },
   async register() { throw new Error("El registro público está deshabilitado. Solicita acceso a Dirección."); },
-  async resetPassword() { throw new Error("El acceso es únicamente con Google."); },
+  async resetPassword() { throw new Error("Solicita a Dirección el restablecimiento de tu contraseña."); },
   async refreshUser() { return this._user; },
   async resendVerification() { return true; },
   async claims() { return this._user ? { email: this._user.email, verified: true, provider: this._user.google ? "google.com" : "password" } : null; },
@@ -337,6 +367,16 @@ if (isCloud) {
   const db = fs.getFirestore(app);
   const storage = stM.getStorage(app);
 
+  // App secundaria para que el dueño cree cuentas sin cerrar su propia sesión.
+  let _secondaryAuth = null;
+  const getSecondaryAuth = () => {
+    if (!_secondaryAuth) {
+      const secApp = appM.initializeApp(CONFIG.firebase, "AdminCreateUser");
+      _secondaryAuth = authM.getAuth(secApp);
+    }
+    return _secondaryAuth;
+  };
+
   const fixTs = (v) => {
     if (v && typeof v.toMillis === "function") return v.toMillis();
     if (Array.isArray(v)) return v.map(fixTs);
@@ -368,10 +408,33 @@ if (isCloud) {
     },
     async logout() { await authM.signOut(auth); },
     async loginEmail(email, pass) { await authM.signInWithEmailAndPassword(auth, email, pass); },
+    async createUserAccount(email, pass, name) {
+      const clean = String(email || "").trim().toLowerCase();
+      if (!clean || !/.+@.+\..+/.test(clean)) throw new Error("Ingresa un correo válido.");
+      if (!pass || String(pass).length < 6) throw new Error("La contraseña debe tener al menos 6 caracteres.");
+      const secAuth = getSecondaryAuth();
+      try {
+        const cred = await authM.createUserWithEmailAndPassword(secAuth, clean, String(pass));
+        if (name) await authM.updateProfile(cred.user, { displayName: String(name).trim() });
+        const uid = cred.user.uid;
+        await authM.signOut(secAuth);
+        return { uid, email: clean };
+      } catch (e) {
+        try { await authM.signOut(secAuth); } catch { /* noop */ }
+        throw e;
+      }
+    },
+    async changePassword(currentPass, newPass) {
+      const user = auth.currentUser;
+      if (!user || !user.email) throw new Error("No hay sesión activa.");
+      const cred = authM.EmailAuthProvider.credential(user.email, String(currentPass));
+      await authM.reauthenticateWithCredential(user, cred);
+      await authM.updatePassword(user, String(newPass));
+      return true;
+    },
     async register(email, pass, name) {
       const cred = await authM.createUserWithEmailAndPassword(auth, email, pass);
       if (name) await authM.updateProfile(cred.user, { displayName: name });
-      await authM.sendEmailVerification(cred.user);
     },
     async resetPassword(email) { await authM.sendPasswordResetEmail(auth, email); },
     // Tras verificar el correo hay que recargar al usuario y renovar el token (las reglas leen email_verified).
@@ -454,7 +517,33 @@ if (isCloud) {
       const resourceType = cloudinaryResourceType(file);
       const ext = String(file.name || "").split(".").pop().toLowerCase();
 
-      // 1. Carga firmada en Cloudinary mediante Cloud Function (API Secret solo en servidor)
+      // 1. Si hay uploadPreset sin firma configurado (ej. "tareas"), subir directo a Cloudinary
+      if (cld.uploadPreset) {
+        const folder = `${rootFolder}/${kind}/${taskId}`;
+        const form = new FormData();
+        form.append("file", file);
+        form.append("upload_preset", cld.uploadPreset);
+        form.append("folder", folder);
+        const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
+          method: "POST",
+          body: form,
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error?.message || "Error al subir el archivo a Cloudinary.");
+        return {
+          name: file.name,
+          url: json.secure_url,
+          publicId: json.public_id,
+          resourceType: json.resource_type || resourceType,
+          format: json.format || ext,
+          bytes: json.bytes || file.size,
+          mime: file.type || "application/octet-stream",
+          folder,
+          storage: "cloudinary",
+        };
+      }
+
+      // 2. Carga firmada mediante Cloud Function (respaldo si no hay uploadPreset)
       try {
         const fnM = await import(base + "firebase-functions.js");
         const functions = fnM.getFunctions(app);
@@ -466,7 +555,7 @@ if (isCloud) {
         form.append("timestamp", String(sig.timestamp));
         form.append("signature", sig.signature);
         form.append("folder", sig.folder);
-        const res = await fetch(`https://api.cloudinary.com/v1_1/${sig.cloudName || cloudName}/${resourceType}/upload`, {
+        const res = await fetch(`https://api.cloudinary.com/v1_1/${sig.cloudName || cloudName}/auto/upload`, {
           method: "POST",
           body: form,
         });
@@ -484,31 +573,6 @@ if (isCloud) {
           storage: "cloudinary",
         };
       } catch (signErr) {
-        // 2. Si hay uploadPreset sin firma configurado, usarlo directamente en Cloudinary
-        if (cld.uploadPreset) {
-          const folder = `${rootFolder}/${kind}/${taskId}`;
-          const form = new FormData();
-          form.append("file", file);
-          form.append("upload_preset", cld.uploadPreset);
-          form.append("folder", folder);
-          const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`, {
-            method: "POST",
-            body: form,
-          });
-          const json = await res.json();
-          if (!res.ok) throw new Error(json.error?.message || "Error al subir a Cloudinary.");
-          return {
-            name: file.name,
-            url: json.secure_url,
-            publicId: json.public_id,
-            resourceType: json.resource_type || resourceType,
-            format: json.format || ext,
-            bytes: json.bytes || file.size,
-            mime: file.type || "application/octet-stream",
-            folder,
-            storage: "cloudinary",
-          };
-        }
         // 3. Respaldo compatible con Firebase Storage si Cloud Functions aún no están desplegadas
         console.warn("[Cloudinary] Usando respaldo Firebase Storage:", signErr?.message || signErr);
         const url = await this.uploadFile(file, `${rootFolder}/${kind}`);
@@ -554,6 +618,8 @@ export const data = {
   },
   logout: () => activeImpl.logout(),
   loginEmail: (e, p) => activeImpl.loginEmail(e, p),
+  createUserAccount: (e, p, n) => activeImpl.createUserAccount(e, p, n),
+  changePassword: (cur, next) => activeImpl.changePassword(cur, next),
   register: (e, p, n) => activeImpl.register(e, p, n),
   resetPassword: (e) => activeImpl.resetPassword(e),
   refreshUser: () => activeImpl.refreshUser(),
